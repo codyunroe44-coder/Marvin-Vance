@@ -2665,6 +2665,57 @@ async def web_listening_ping(request):
             user["id"], pos_x, pos_y)
     return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
 
+LISTENING_SCENES = ("everyday", "session", "friday", "christmas")
+
+
+async def web_listening_scene_get(request):
+    """What the room is up to right now — shared by everyone in it.
+    A scene set by a member in the last 12 hours wins; otherwise the
+    page falls back to the occasion (Friday hangout, Christmas)."""
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        scene = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'listening_scene';")
+        at = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'listening_scene_at';")
+    if scene not in LISTENING_SCENES:
+        scene = None
+    try:
+        at_ts = int(at)
+    except (TypeError, ValueError):
+        at_ts = None
+    return aiohttp_web.json_response({"scene": scene, "set_at": at_ts}, headers=_web_chat_cors_headers())
+
+
+async def web_listening_scene_post(request):
+    """A member changes what the room is up to (and what the brothers
+    are wearing) — for everybody in the room."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return aiohttp_web.json_response({"error": "Log in first.", "need_account": True},
+                                         status=401, headers=_web_chat_cors_headers())
+    if not user["approved"]:
+        return aiohttp_web.json_response({"error": "This account can't change the room."},
+                                         status=403, headers=_web_chat_cors_headers())
+    scene = str(data.get("scene") or "").strip().lower()
+    if scene not in LISTENING_SCENES:
+        return aiohttp_web.json_response({"error": "That's not one of the room's moods."},
+                                         status=400, headers=_web_chat_cors_headers())
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_meta (key, value) VALUES ('listening_scene', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = $1;", scene)
+        await conn.execute(
+            "INSERT INTO web_meta (key, value) VALUES ('listening_scene_at', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = $1;", str(int(time.time())))
+    return aiohttp_web.json_response({"ok": True, "scene": scene}, headers=_web_chat_cors_headers())
+
+
 async def web_listening_visitors(request):
     """Who is in the studio right now (checked in within the last few
     minutes) — public, so the room feels alive before you even log in."""
@@ -4511,6 +4562,9 @@ def build_web_chat_app():
     app.router.add_options("/listening/visitors", web_chat_options)
     app.router.add_get("/listening/requests", web_listening_requests_get)
     app.router.add_post("/listening/requests", web_listening_request_post)
+    app.router.add_get("/listening/scene", web_listening_scene_get)
+    app.router.add_post("/listening/scene", web_listening_scene_post)
+    app.router.add_options("/listening/scene", web_chat_options)
     app.router.add_options("/listening/requests", web_chat_options)
     app.router.add_post("/auth/register", web_auth_register)
     app.router.add_options("/auth/register", web_chat_options)
