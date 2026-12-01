@@ -1695,10 +1695,17 @@ async def web_chat_reply(request):
         # room feels like the two of them hanging out on the couch.
         global _listening_last_persona
         low = message_text.lower()
-        wants_luca = "luca" in low and "marvin" not in low
-        if wants_luca or ("marvin" not in low and _listening_last_persona == "marvin"):
+        # Tapping a brother in the room talks to him one-on-one.
+        directed = str(data.get("to") or "").strip().lower()
+        if directed == "luca":
             return await _web_listening_luca_reply(user, message_text)
-        _listening_last_persona = "marvin"
+        if directed == "marvin":
+            _listening_last_persona = "marvin"
+        else:
+            wants_luca = "luca" in low and "marvin" not in low
+            if wants_luca or ("marvin" not in low and _listening_last_persona == "marvin"):
+                return await _web_listening_luca_reply(user, message_text)
+            _listening_last_persona = "marvin"
 
     session_id = f"{room}:{user['id']}"
     now = time.time()
