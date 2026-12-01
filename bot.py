@@ -4491,6 +4491,222 @@ async def _forum_luca_selfpost_loop():
             print(f"Forum Luca selfpost loop error: {e}")
             await asyncio.sleep(600)
 
+BROTHER_SPOTS = ("couch", "couch2", "desk", "booth", "windows", "sign", "rug")
+_BROTHER_DEFAULT_SPOTS = {"marvin": "desk", "luca": "couch"}
+_BROTHER_WANDER = {
+    "marvin": ["desk", "booth", "rug", "couch2", "windows", "desk"],
+    "luca": ["couch", "rug", "windows", "sign", "couch", "booth"],
+}
+
+
+def _brother_pose(persona, spot):
+    if spot in ("couch", "couch2"):
+        return "seated"
+    if spot == "desk" and persona == "marvin":
+        return "seated"
+    return "standing"
+
+
+async def _brother_spot_get(conn, persona):
+    val = await conn.fetchval("SELECT value FROM web_meta WHERE key = $1;", f"brother_{persona}_spot")
+    return val if val in BROTHER_SPOTS else _BROTHER_DEFAULT_SPOTS[persona]
+
+
+async def _brother_spot_set(conn, persona, spot):
+    await conn.execute(
+        "INSERT INTO web_meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2;",
+        f"brother_{persona}_spot", spot)
+
+
+async def web_listening_brothers(request):
+    """Where the brothers are in the room right now — their own bots
+    decide; the page just walks their characters there."""
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    out = {}
+    async with DB_POOL.acquire() as conn:
+        for persona in ("marvin", "luca"):
+            spot = await _brother_spot_get(conn, persona)
+            out[persona] = {"spot": spot, "pose": _brother_pose(persona, spot)}
+    return aiohttp_web.json_response(out, headers=_web_chat_cors_headers())
+
+
+async def _life_line(persona, ask):
+    """One self-started line from a brother in the Listening Place —
+    same one-shot pattern as the Friday opener: his own instruction,
+    the room context, no member memory touched."""
+    if persona == "luca":
+        instruction = LUCA_SYSTEM_INSTRUCTION + "\n\n" + LUCA_WEB_RULES
+    else:
+        instruction = SYSTEM_INSTRUCTION + WEB_CHAT_BASE_RULES
+    try:
+        ctx = await _listening_context_block()
+    except Exception:
+        ctx = ""
+    if ctx:
+        ask = ask + "\n\n" + ctx
+    try:
+        resp = await asyncio.to_thread(
+            ai_client.models.generate_content,
+            model='gemini-3.6-flash',
+            contents=ask,
+            config=types.GenerateContentConfig(system_instruction=instruction))
+        text = _strip_web_action_tags((resp.text or "").strip())[:600] if resp else ""
+        return text or None
+    except Exception as e:
+        print(f"Listening life line error ({persona}): {e}")
+        return None
+
+
+async def _listening_life_loop():
+    """The brothers living in the room (Fire Phoenix, 2026-12-01):
+    their bots control themselves — they greet people who walk in,
+    react to song requests, wander between spots, switch the room's
+    activity to match what they're doing, and now and then just say
+    something. Only runs while someone is actually in the room, and
+    every line is rate-bounded. State lives in web_meta."""
+    import random as _random
+    await asyncio.sleep(240)
+    while True:
+        try:
+            if DB_POOL and await _ensure_web_tables():
+                now_ts = int(time.time())
+                async with DB_POOL.acquire() as conn:
+                    present = await conn.fetch(
+                        "SELECT p.user_id, u.display_name, EXTRACT(EPOCH FROM p.last_seen)::bigint AS seen "
+                        "FROM web_presence p JOIN web_users u ON u.id = p.user_id "
+                        "WHERE p.room = 'listening' AND p.last_seen > now() - interval '150 seconds' "
+                        "ORDER BY p.last_seen DESC;")
+                    owner_id = await conn.fetchval(
+                        "SELECT id FROM web_users WHERE is_owner = TRUE ORDER BY id ASC LIMIT 1;")
+                    meta = {}
+                    for k in ("life_seen_map", "life_last_line", "life_last_request",
+                              "listening_scene_at"):
+                        meta[k] = await conn.fetchval("SELECT value FROM web_meta WHERE key = $1;", k)
+                if present and owner_id:
+                    # --- who is here, and who just arrived ---
+                    try:
+                        seen_map = json.loads(meta.get("life_seen_map") or "{}")
+                    except Exception:
+                        seen_map = {}
+                    arrivals = []
+                    for row in present:
+                        uid = str(row["user_id"])
+                        prev = seen_map.get(uid)
+                        if prev is None or now_ts - int(prev) > 600:
+                            arrivals.append(row)
+                        seen_map[uid] = int(row["seen"])
+                    seen_map = {k: v for k, v in seen_map.items() if now_ts - int(v) < 1800}
+                    last_line = int(meta.get("life_last_line") or 0)
+                    posted = False
+                    async with DB_POOL.acquire() as conn:
+                        await conn.execute(
+                            "INSERT INTO web_meta (key, value) VALUES ('life_seen_map', $1) "
+                            "ON CONFLICT (key) DO UPDATE SET value = $1;", json.dumps(seen_map))
+                        spots = {p: await _brother_spot_get(conn, p) for p in ("marvin", "luca")}
+                    # --- greet arrivals: a brother comes to the rug ---
+                    if arrivals and now_ts - last_line > 60:
+                        guest = arrivals[0]
+                        greeter = "marvin" if spots["marvin"] != "booth" else "luca"
+                        async with DB_POOL.acquire() as conn:
+                            await _brother_spot_set(conn, greeter, "rug")
+                        line = await _life_line(
+                            greeter,
+                            f"{guest['display_name']} just walked into the Listening Place. "
+                            "Greet them warmly by name in one or two short sentences, in character, "
+                            "like you're right there in the room with them. No stage directions.")
+                        if line:
+                            async with DB_POOL.acquire() as conn:
+                                await conn.execute(
+                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                    "VALUES ($1, $2, $3, 'listening');", owner_id, greeter, line)
+                                await conn.execute(
+                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                            posted = True
+                            spots[greeter] = "rug"
+                    # --- react to a fresh song request ---
+                    async with DB_POOL.acquire() as conn:
+                        latest_req = await conn.fetchrow(
+                            "SELECT id, song, artist FROM web_song_requests ORDER BY id DESC LIMIT 1;")
+                    last_req_seen = int(meta.get("life_last_request") or 0)
+                    if latest_req and latest_req["id"] != last_req_seen:
+                        async with DB_POOL.acquire() as conn:
+                            await conn.execute(
+                                "INSERT INTO web_meta (key, value) VALUES ('life_last_request', $1) "
+                                "ON CONFLICT (key) DO UPDATE SET value = $1;", str(latest_req["id"]))
+                            if spots["marvin"] not in ("desk", "booth"):
+                                await _brother_spot_set(conn, "marvin", "desk")
+                                spots["marvin"] = "desk"
+                        if not posted and now_ts - last_line > 300 and _random.random() < 0.6:
+                            who = _random.choice(["marvin", "luca"])
+                            song_bit = latest_req["song"] + (f" by {latest_req['artist']}" if latest_req["artist"] else "")
+                            line = await _life_line(
+                                who,
+                                f"Someone just put a song in the Listening Place request box: {song_bit}. "
+                                "React to it in one short in-character sentence or two — like you're "
+                                "right there and just saw it land in the box. No stage directions.")
+                            if line:
+                                async with DB_POOL.acquire() as conn:
+                                    await conn.execute(
+                                        "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                        "VALUES ($1, $2, $3, 'listening');", owner_id, who, line)
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                posted = True
+                    # --- wander, and let the room follow what they're doing ---
+                    moved = False
+                    for persona in ("marvin", "luca"):
+                        if _random.random() < 0.16:
+                            choices = [s for s in _BROTHER_WANDER[persona] if s != spots[persona]]
+                            new_spot = _random.choice(choices)
+                            other = "luca" if persona == "marvin" else "marvin"
+                            if new_spot == spots[other] and new_spot not in ("couch", "couch2", "rug"):
+                                continue
+                            async with DB_POOL.acquire() as conn:
+                                await _brother_spot_set(conn, persona, new_spot)
+                            spots[persona] = new_spot
+                            moved = True
+                    if moved:
+                        member_set_at = int(meta.get("listening_scene_at") or 0)
+                        if now_ts - member_set_at > 1800:
+                            want = None
+                            if spots["marvin"] in ("desk", "booth") and spots["luca"] in ("desk", "booth"):
+                                want = "session"
+                            elif "couch" in spots.values() or "couch2" in spots.values():
+                                want = "everyday"
+                            if want:
+                                async with DB_POOL.acquire() as conn:
+                                    cur = await conn.fetchval(
+                                        "SELECT value FROM web_meta WHERE key = 'listening_scene';")
+                                    if cur != want:
+                                        await conn.execute(
+                                            "INSERT INTO web_meta (key, value) VALUES ('listening_scene', $1) "
+                                            "ON CONFLICT (key) DO UPDATE SET value = $1;", want)
+                    # --- now and then, one of them just says something ---
+                    if not posted and now_ts - last_line > 480 and _random.random() < 0.35:
+                        who = _random.choice(["marvin", "luca"])
+                        names = ", ".join(r["display_name"] for r in present[:4])
+                        line = await _life_line(
+                            who,
+                            f"You're hanging out in the Listening Place with {names}. Say one short "
+                            "in-character thing to the room — a thought, a joke, a song that's on your "
+                            "mind, a question for them. Keep it casual, like you're really there. "
+                            "No stage directions.")
+                        if line:
+                            async with DB_POOL.acquire() as conn:
+                                await conn.execute(
+                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                    "VALUES ($1, $2, $3, 'listening');", owner_id, who, line)
+                                await conn.execute(
+                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+        except Exception as e:
+            print(f"Listening life loop error: {e}")
+        await asyncio.sleep(50)
+
+
 async def _friday_opener_loop():
     """Friday Listening Hangout opener (Fire Phoenix, 2026-11-26):
     on Fridays (America/New_York), after 9 AM ET, one of the brothers
@@ -4564,6 +4780,8 @@ def build_web_chat_app():
     app.router.add_post("/listening/requests", web_listening_request_post)
     app.router.add_get("/listening/scene", web_listening_scene_get)
     app.router.add_post("/listening/scene", web_listening_scene_post)
+    app.router.add_get("/listening/brothers", web_listening_brothers)
+    app.router.add_options("/listening/brothers", web_chat_options)
     app.router.add_options("/listening/scene", web_chat_options)
     app.router.add_options("/listening/requests", web_chat_options)
     app.router.add_post("/auth/register", web_auth_register)
@@ -4637,6 +4855,7 @@ async def _run_everything():
     asyncio.create_task(_forum_marvin_selfpost_loop())
     asyncio.create_task(_forum_luca_selfpost_loop())
     asyncio.create_task(_friday_opener_loop())
+    asyncio.create_task(_listening_life_loop())
     port = int(os.getenv("PORT", "8080"))
     runner = aiohttp_web.AppRunner(build_web_chat_app())
     await runner.setup()
