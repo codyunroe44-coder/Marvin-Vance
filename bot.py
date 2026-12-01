@@ -1926,6 +1926,8 @@ CREATE TABLE IF NOT EXISTS web_presence (
     room TEXT NOT NULL DEFAULT 'listening',
     last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_x DOUBLE PRECISION;
+ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION;
 CREATE TABLE IF NOT EXISTS web_song_requests (
     id SERIAL PRIMARY KEY,
     user_id INT REFERENCES web_users(id) ON DELETE SET NULL,
@@ -2638,11 +2640,22 @@ async def web_listening_ping(request):
                                          status=401, headers=_web_chat_cors_headers())
     if not await _ensure_web_tables():
         return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    # Where their avatar is standing in the studio, as percentages of
+    # the room picture — the page sends it when they walk somewhere.
+    try:
+        pos_x = float(data.get("x"))
+        pos_y = float(data.get("y"))
+    except (TypeError, ValueError):
+        pos_x = pos_y = None
+    if pos_x is not None:
+        pos_x = min(97.0, max(3.0, pos_x))
+        pos_y = min(93.0, max(50.0, pos_y))
     async with DB_POOL.acquire() as conn:
         await conn.execute(
-            "INSERT INTO web_presence (user_id, room, last_seen) VALUES ($1, 'listening', now()) "
-            "ON CONFLICT (user_id) DO UPDATE SET room = 'listening', last_seen = now();",
-            user["id"])
+            "INSERT INTO web_presence (user_id, room, last_seen, pos_x, pos_y) VALUES ($1, 'listening', now(), $2, $3) "
+            "ON CONFLICT (user_id) DO UPDATE SET room = 'listening', last_seen = now(), "
+            "pos_x = COALESCE($2, web_presence.pos_x), pos_y = COALESCE($3, web_presence.pos_y);",
+            user["id"], pos_x, pos_y)
     return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
 
 async def web_listening_visitors(request):
@@ -2652,7 +2665,8 @@ async def web_listening_visitors(request):
     if await _ensure_web_tables():
         async with DB_POOL.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT u.username, u.display_name, u.avatar, u.verified_identity, u.is_owner, u.is_admin "
+                "SELECT u.username, u.display_name, u.avatar, u.verified_identity, u.is_owner, u.is_admin, "
+                "p.pos_x, p.pos_y "
                 "FROM web_presence p JOIN web_users u ON u.id = p.user_id "
                 "WHERE p.room = 'listening' AND p.last_seen > now() - interval '150 seconds' "
                 "ORDER BY u.display_name LIMIT 60;")
