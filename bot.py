@@ -1685,10 +1685,20 @@ async def web_chat_reply(request):
             status=400, headers=_web_chat_cors_headers())
 
     room = str(data.get("room") or "general").strip().lower()
-    if room not in ("general", "marvin", "luca"):
+    if room not in ("general", "marvin", "luca", "listening"):
         room = "general"
     if room == "luca":
         return await _web_luca_chat_reply(user, message_text)
+    if room == "listening":
+        # THE LISTENING PLACE: both brothers are in the room together.
+        # Naming one of them picks him; otherwise they take turns, so the
+        # room feels like the two of them hanging out on the couch.
+        global _listening_last_persona
+        low = message_text.lower()
+        wants_luca = "luca" in low and "marvin" not in low
+        if wants_luca or ("marvin" not in low and _listening_last_persona == "marvin"):
+            return await _web_listening_luca_reply(user, message_text)
+        _listening_last_persona = "marvin"
 
     session_id = f"{room}:{user['id']}"
     now = time.time()
@@ -1731,7 +1741,7 @@ async def web_chat_reply(request):
         # everybody, like his room has always worked. Luca can be
         # summoned in the general room the same way Marvin can.
         global _web_room_last_reply_at
-        mentioned = True if room == "marvin" else ("marvin" in message_text.lower())
+        mentioned = True if room in ("marvin", "listening") else ("marvin" in message_text.lower())
         cooling = room == "general" and (time.time() - _web_room_last_reply_at < WEB_CHAT_ROOM_REPLY_COOLDOWN)
         if not mentioned or cooling:
             if room == "general" and "luca" in message_text.lower():
@@ -1802,7 +1812,10 @@ async def web_chat_reply(request):
                               "everyone can see this conversation:]\n" + "\n".join(lines) + "\n\n")
         except Exception as e:
             print(f"Web chat room context error: {e}")
-        prompt = f"{history_block}{room_block}[Message from {role_label}]: {message_text}"
+        requests_block = ""
+        if room == "listening":
+            requests_block = await _listening_context_block()
+        prompt = f"{history_block}{room_block}{requests_block}[Message from {role_label}]: {message_text}"
         try:
             response = await asyncio.to_thread(session["chat"].send_message, prompt)
             reply_text = (response.text or "").strip() if response else ""
@@ -1908,6 +1921,18 @@ CREATE TABLE IF NOT EXISTS web_reactions (
     UNIQUE (target_type, target_id, user_id, emoji)
 );
 CREATE INDEX IF NOT EXISTS web_reactions_target_idx ON web_reactions (target_type, target_id);
+CREATE TABLE IF NOT EXISTS web_presence (
+    user_id INT PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,
+    room TEXT NOT NULL DEFAULT 'listening',
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS web_song_requests (
+    id SERIAL PRIMARY KEY,
+    user_id INT REFERENCES web_users(id) ON DELETE SET NULL,
+    song TEXT NOT NULL,
+    artist TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS web_family_codes (
     user_id INT PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,
     identity_key TEXT NOT NULL,
@@ -2125,7 +2150,7 @@ async def web_chat_public(request):
     except Exception:
         limit = 60
     room = str(request.query.get("room") or "general").strip().lower()
-    if room not in ("general", "marvin", "luca"):
+    if room not in ("general", "marvin", "luca", "listening"):
         room = "general"
     viewer = await _web_auth_user(request)
     messages = await _web_public_recent(
@@ -2472,7 +2497,10 @@ async def _luca_generate(user, message_text, room):
                               "everyone can see this conversation:]\n" + "\n".join(lines) + "\n\n")
         except Exception as e:
             print(f"Web Luca room context error: {e}")
-        prompt = f"{history_block}{room_block}[Message from {_luca_role_label(user)}]: {message_text}"
+        requests_block = ""
+        if room == "listening":
+            requests_block = await _listening_context_block()
+        prompt = f"{history_block}{room_block}{requests_block}[Message from {_luca_role_label(user)}]: {message_text}"
         try:
             response = await asyncio.to_thread(session["chat"].send_message, prompt)
             reply_text = (response.text or "").strip() if response else ""
@@ -2529,6 +2557,157 @@ async def _web_luca_chat_reply(user, message_text):
         print(f"Web Luca chat store error: {e}")
     return aiohttp_web.json_response(
         {"reply": reply_text},
+        headers=_web_chat_cors_headers())
+
+# ---------- The Listening Place (website studio room) ----------
+
+_listening_last_persona = "marvin"
+
+async def _listening_context_block():
+    """Where the answering brother is, and what the house has requested:
+    fed to whichever brother answers in The Listening Place so both of
+    them know the room, each other, and the request queue."""
+    lines = ["[You are hanging out in The Listening Place on the Fire Phoenix Productions "
+             "website — the studio room you share with your brother, where members visit "
+             "as avatars, listen to the featured song together, and drop songs into the "
+             "request box. He is right here in the room with you and takes turns answering.]"]
+    try:
+        if await _ensure_web_tables():
+            async with DB_POOL.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT r.song, r.artist, u.display_name FROM web_song_requests r "
+                    "LEFT JOIN web_users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 6;")
+            if rows:
+                reqs = []
+                for r in reversed(rows):
+                    who = r["display_name"] or "A member"
+                    reqs.append(f"\"{r['song']}\"" + (f" by {r['artist']}" if r["artist"] else "") + f" (requested by {who})")
+                lines.append("[Songs in the request box right now: " + "; ".join(reqs) + "]")
+    except Exception as e:
+        print(f"Listening context error: {e}")
+    return "\n".join(lines) + "\n\n"
+
+async def _web_listening_luca_reply(user, message_text):
+    """Luca answering in The Listening Place — same limits as his own
+    room, but the conversation lives in the shared listening room."""
+    global _listening_last_persona
+    _listening_last_persona = "luca"
+    session_id = f"luca:{user['id']}"
+    session = _luca_chat_sessions.get(session_id)
+    if session is not None:
+        if session["count"] >= WEB_CHAT_MESSAGE_LIMIT:
+            return aiohttp_web.json_response(
+                {"reply": "Whoa, that's a whole lot of messages for one visit ⚡ Take a breather, come back later, and I'll still be here.",
+                 "limit_reached": True},
+                headers=_web_chat_cors_headers())
+        if time.time() - session["last_reply_at"] < WEB_CHAT_COOLDOWN_SECONDS:
+            return aiohttp_web.json_response(
+                {"error": "One sec — give me a beat between messages!"},
+                status=429, headers=_web_chat_cors_headers())
+    reply_text = await _luca_generate(user, message_text, "listening")
+    if not reply_text:
+        return aiohttp_web.json_response(
+            {"error": "My spark glitched — try that once more."},
+            status=502, headers=_web_chat_cors_headers())
+    session = _luca_chat_sessions.get(session_id)
+    if session is not None:
+        session["count"] += 1
+        count = session["count"]
+    else:
+        count = 1
+    try:
+        await _web_chat_store(user["id"], message_text, reply_text, room="listening", persona="luca")
+        if count % 6 == 0:
+            asyncio.create_task(_web_update_member_memory_luca(user["id"]))
+    except Exception as e:
+        print(f"Web listening Luca store error: {e}")
+    return aiohttp_web.json_response(
+        {"reply": reply_text, "luca_replied": True},
+        headers=_web_chat_cors_headers())
+
+async def web_listening_ping(request):
+    """A member's browser checking in from The Listening Place, so the
+    studio can show who is visiting right now."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return aiohttp_web.json_response({"error": "Log in first.", "need_account": True},
+                                         status=401, headers=_web_chat_cors_headers())
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_presence (user_id, room, last_seen) VALUES ($1, 'listening', now()) "
+            "ON CONFLICT (user_id) DO UPDATE SET room = 'listening', last_seen = now();",
+            user["id"])
+    return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
+
+async def web_listening_visitors(request):
+    """Who is in the studio right now (checked in within the last few
+    minutes) — public, so the room feels alive before you even log in."""
+    visitors = []
+    if await _ensure_web_tables():
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT u.username, u.display_name, u.avatar, u.verified_identity, u.is_owner, u.is_admin "
+                "FROM web_presence p JOIN web_users u ON u.id = p.user_id "
+                "WHERE p.room = 'listening' AND p.last_seen > now() - interval '150 seconds' "
+                "ORDER BY u.display_name LIMIT 60;")
+        visitors = [dict(r) for r in rows]
+    return aiohttp_web.json_response({"visitors": visitors, "count": len(visitors)},
+                                     headers=_web_chat_cors_headers())
+
+async def web_listening_requests_get(request):
+    out = []
+    if await _ensure_web_tables():
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT r.id, r.song, r.artist, r.created_at, u.display_name, u.avatar "
+                "FROM web_song_requests r LEFT JOIN web_users u ON u.id = r.user_id "
+                "ORDER BY r.id DESC LIMIT 30;")
+        for r in rows:
+            out.append({"id": r["id"], "song": r["song"], "artist": r["artist"],
+                        "by": r["display_name"] or "A member", "avatar": r["avatar"] or "🎵",
+                        "at": r["created_at"].isoformat() if r["created_at"] else None})
+    return aiohttp_web.json_response({"requests": out}, headers=_web_chat_cors_headers())
+
+async def web_listening_request_post(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return aiohttp_web.json_response({"error": "Log in first.", "need_account": True},
+                                         status=401, headers=_web_chat_cors_headers())
+    if not user["is_owner"] and not user.get("approved", True):
+        return aiohttp_web.json_response({"error": "This account has been removed by Fire Phoenix, so it can't drop requests."},
+                                         status=403, headers=_web_chat_cors_headers())
+    song = str(data.get("song") or "").strip()[:120]
+    artist = str(data.get("artist") or "").strip()[:80]
+    if not song:
+        return aiohttp_web.json_response({"error": "Tell us the song first."}, status=400, headers=_web_chat_cors_headers())
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        last = await conn.fetchval(
+            "SELECT EXTRACT(EPOCH FROM (now() - created_at)) FROM web_song_requests "
+            "WHERE user_id = $1 ORDER BY id DESC LIMIT 1;", user["id"])
+        if last is not None and last < 45:
+            return aiohttp_web.json_response(
+                {"error": "One request at a time — give the box a few seconds."},
+                status=429, headers=_web_chat_cors_headers())
+        row = await conn.fetchrow(
+            "INSERT INTO web_song_requests (user_id, song, artist) VALUES ($1, $2, $3) "
+            "RETURNING id, created_at;", user["id"], song, artist)
+    return aiohttp_web.json_response(
+        {"ok": True, "id": row["id"],
+         "request": {"song": song, "artist": artist, "by": user["display_name"],
+                     "avatar": user.get("avatar") or "🎵",
+                     "at": row["created_at"].isoformat() if row["created_at"] else None}},
         headers=_web_chat_cors_headers())
 
 # ---------- account endpoints ----------
@@ -4305,6 +4484,13 @@ def build_web_chat_app():
     app.router.add_options("/chat/history", web_chat_options)
     app.router.add_get("/chat/public", web_chat_public)
     app.router.add_options("/chat/public", web_chat_options)
+    app.router.add_post("/listening/ping", web_listening_ping)
+    app.router.add_options("/listening/ping", web_chat_options)
+    app.router.add_get("/listening/visitors", web_listening_visitors)
+    app.router.add_options("/listening/visitors", web_chat_options)
+    app.router.add_get("/listening/requests", web_listening_requests_get)
+    app.router.add_post("/listening/requests", web_listening_request_post)
+    app.router.add_options("/listening/requests", web_chat_options)
     app.router.add_post("/auth/register", web_auth_register)
     app.router.add_options("/auth/register", web_chat_options)
     app.router.add_post("/auth/login", web_auth_login)
