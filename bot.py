@@ -4535,15 +4535,21 @@ async def _brother_spot_set(conn, persona, spot):
         f"brother_{persona}_spot", spot)
 
 
-def _key_out_character(img_bytes, key=(255, 0, 255), tol=45, ramp=60):
-    """Cut one character pose out of a chroma sheet half with PIL only:
-    difference-from-key -> alpha ramp -> autocrop -> PNG bytes."""
+def _key_out_character(img_bytes):
+    """Cut one character pose out of a chroma sheet half with PIL only.
+    The key color is sampled from the sheet's own corners — AI
+    backgrounds are never the exact requested color, and keying on a
+    fixed color leaves a colored haze around the character."""
     import io as _io
     from PIL import Image, ImageChops
     im = Image.open(_io.BytesIO(img_bytes)).convert("RGB")
+    w, h = im.size
+    px = im.load()
+    samples = [px[6, 6], px[w - 7, 6], px[6, h - 7], px[w - 7, h - 7]]
+    key = tuple(sum(s[i] for s in samples) // 4 for i in range(3))
     bg = Image.new("RGB", im.size, key)
     diff = ImageChops.difference(im, bg).convert("L")
-    alpha = diff.point(lambda v: 0 if v <= tol else (255 if v >= tol + ramp else int((v - tol) * 255 / ramp)))
+    alpha = diff.point(lambda v: 0 if v <= 30 else (255 if v >= 110 else int((v - 30) * 255 / 80)))
     out = im.convert("RGBA")
     out.putalpha(alpha)
     bbox = alpha.getbbox()
