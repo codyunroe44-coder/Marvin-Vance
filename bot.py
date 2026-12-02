@@ -1988,6 +1988,7 @@ ALTER TABLE web_users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS email TEXT;
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS google_sub TEXT;
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS discord_oauth_id TEXT;
+ALTER TABLE web_users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE UNIQUE INDEX IF NOT EXISTS web_users_email_idx ON web_users (LOWER(email)) WHERE email IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS web_users_google_idx ON web_users (google_sub) WHERE google_sub IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS web_users_discord_oauth_idx ON web_users (discord_oauth_id) WHERE discord_oauth_id IS NOT NULL;
@@ -1996,6 +1997,12 @@ CREATE TABLE IF NOT EXISTS web_password_resets (
     user_id INT NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,
     expires_at DOUBLE PRECISION NOT NULL,
     used BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS web_email_verifications (
+    token_hash TEXT PRIMARY KEY,
+    user_id INT NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL
 );
 CREATE TABLE IF NOT EXISTS web_oauth_states (
     state TEXT PRIMARY KEY,
@@ -2114,7 +2121,7 @@ async def _user_for_token(request, data):
         row = await conn.fetchrow(
             """SELECT u.id, u.username, u.display_name, u.is_owner, u.owner_verified, u.verified_identity,
                       u.approved, u.discord_identity, u.is_admin, u.avatar, u.about_me, u.welcomed,
-                      u.email, u.google_sub, u.discord_oauth_id
+                      u.email, u.email_verified, u.google_sub, u.discord_oauth_id
                FROM web_sessions s JOIN web_users u ON u.id = s.user_id
                WHERE s.token = $1 AND s.expires_at > $2;""",
             token, time.time())
@@ -2145,6 +2152,7 @@ def _public_user(user, token=None):
            "avatar": user.get("avatar") or "🔥",
            "about_me": user.get("about_me") or "",
            "email": user.get("email"),
+           "email_verified": bool(user.get("email_verified")),
            "has_google": bool(user.get("google_sub")),
            "has_discord_login": bool(user.get("discord_oauth_id"))}
     if token:
@@ -3128,11 +3136,15 @@ async def web_auth_register(request):
             return aiohttp_web.json_response({"error": "That email is already on an account — log in, or use Forgot password on the Account page."}, status=409, headers=_web_chat_cors_headers())
         try:
             row = await conn.fetchrow(
-                "INSERT INTO web_users (username, display_name, password_hash, approved, email) VALUES ($1, $2, $3, TRUE, $4) RETURNING id, username, display_name, is_owner, approved, discord_identity, avatar, about_me, welcomed, email, google_sub, discord_oauth_id;",
+                "INSERT INTO web_users (username, display_name, password_hash, approved, email) VALUES ($1, $2, $3, TRUE, $4) RETURNING id, username, display_name, is_owner, approved, discord_identity, avatar, about_me, welcomed, email, email_verified, google_sub, discord_oauth_id;",
                 username, display_name, _hash_password(password), email)
         except Exception:
             return aiohttp_web.json_response({"error": "That username is already taken — pick another one."}, status=409, headers=_web_chat_cors_headers())
     token = await _create_web_session(row["id"])
+    try:
+        await _queue_verify_email(row["id"], email)
+    except Exception as e:
+        print(f"Verify email queue failed for {username}: {e}")
     return aiohttp_web.json_response(_public_user(dict(row), token), headers=_web_chat_cors_headers())
 
 async def web_auth_login(request):
@@ -3148,7 +3160,7 @@ async def web_auth_login(request):
     password = str(data.get("password") or "")
     async with DB_POOL.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, username, display_name, password_hash, is_owner, owner_verified, verified_identity, approved, discord_identity, avatar, about_me, welcomed, email, google_sub, discord_oauth_id FROM web_users WHERE username = $1;",
+            "SELECT id, username, display_name, password_hash, is_owner, owner_verified, verified_identity, approved, discord_identity, avatar, about_me, welcomed, email, email_verified, google_sub, discord_oauth_id FROM web_users WHERE username = $1;",
             username)
     if row is None or not _check_password(password, row["password_hash"]):
         return aiohttp_web.json_response({"error": "That username and password do not match."}, status=401, headers=_web_chat_cors_headers())
@@ -3329,6 +3341,65 @@ def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
         gmail_refresh_token)
 
 
+def _send_verify_email_sync(to_email, raw_token, gmail_refresh_token=""):
+    link = f"{SITE_WEB_ORIGIN}/account?verify={raw_token}"
+    return _send_site_email_sync(
+        to_email,
+        "Verify your email — Fire Phoenix Productions",
+        "Hi! Welcome to Fire Phoenix Productions.\n\n"
+        "Tap this link within the next 24 hours to verify this email is yours:\n"
+        f"{link}\n\n"
+        "Verifying proves the address belongs to the account's real owner, so "
+        "password-reset emails to it can be trusted. Your account works either "
+        "way — this just proves the email.\n\n"
+        "If you didn't sign up, just ignore this email.\n",
+        gmail_refresh_token)
+
+
+async def _queue_verify_email(user_id, email):
+    """Store a fresh verification token (24 hours, single-use) and send
+    the verification email in the background, recording the attempt in
+    web_meta the same way the reset sender does."""
+    raw = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    async with DB_POOL.acquire() as conn:
+        await conn.execute("DELETE FROM web_email_verifications WHERE user_id = $1;", user_id)
+        await conn.execute(
+            "INSERT INTO web_email_verifications (token_hash, user_id, email, expires_at) "
+            "VALUES ($1, $2, $3, $4);",
+            token_hash, user_id, email, time.time() + 86400)
+
+    async def _send():
+        gmail_rt = ""
+        try:
+            async with DB_POOL.acquire() as conn3:
+                r3 = await conn3.fetchrow(
+                    "SELECT value FROM web_meta WHERE key = 'gmail_refresh_token';")
+                if r3 and r3["value"]:
+                    gmail_rt = r3["value"]
+        except Exception:
+            pass
+        try:
+            result = await asyncio.to_thread(_send_verify_email_sync, email, raw, gmail_rt)
+        except Exception as e:
+            result = f"error: {type(e).__name__}: {e}"[:300]
+        print(f"[mail] verify email to {email}: {result}")
+        try:
+            async with DB_POOL.acquire() as conn2:
+                await conn2.execute(
+                    "INSERT INTO web_meta (key, value) VALUES ('verify_mail_last_attempt', $1) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+                    time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
+                await conn2.execute(
+                    "INSERT INTO web_meta (key, value) VALUES ('verify_mail_last_result', $1) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;", result)
+        except Exception:
+            pass
+    _task = asyncio.create_task(_send())
+    _MAIL_BG_TASKS.add(_task)
+    _task.add_done_callback(_MAIL_BG_TASKS.discard)
+
+
 async def web_auth_set_email(request):
     """A signed-in member adds or changes the email on their account."""
     try:
@@ -3346,9 +3417,78 @@ async def web_auth_set_email(request):
             "SELECT id FROM web_users WHERE LOWER(email) = $1 AND id <> $2;", email, user["id"])
         if clash:
             return _web_error("That email is already on another account here.", 409)
-        await conn.execute("UPDATE web_users SET email = $2 WHERE id = $1;", user["id"], email)
+        await conn.execute("UPDATE web_users SET email = $2, email_verified = FALSE WHERE id = $1;", user["id"], email)
         fresh = await conn.fetchrow("SELECT * FROM web_users WHERE id = $1;", user["id"])
+    try:
+        await _queue_verify_email(user["id"], email)
+    except Exception as e:
+        print(f"Verify email queue failed for user {user['id']}: {e}")
     return aiohttp_web.json_response(_public_user(dict(fresh)), headers=_web_chat_cors_headers())
+
+
+async def web_auth_verify_email(request):
+    """The link in the verification email lands on the Account page,
+    which posts the token here. The token alone is the proof — no
+    login needed. Single-use, 24 hours, and only good for the email
+    address it was sent to."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    raw = str(data.get("token") or "")
+    if not raw:
+        return _web_error("That verification link looks incomplete.", 400)
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM web_email_verifications WHERE token_hash = $1;", token_hash)
+        if row is None or row["expires_at"] < time.time():
+            if row is not None:
+                await conn.execute(
+                    "DELETE FROM web_email_verifications WHERE token_hash = $1;", token_hash)
+            return _web_error("That verification link has expired or was already used — log in and tap Resend on the Account page for a fresh one.", 400)
+        user = await conn.fetchrow("SELECT * FROM web_users WHERE id = $1;", row["user_id"])
+        if user is None or (user["email"] or "").lower() != row["email"].lower():
+            await conn.execute(
+                "DELETE FROM web_email_verifications WHERE token_hash = $1;", token_hash)
+            return _web_error("That link was for an older email address — log in and tap Resend on the Account page for a fresh one.", 400)
+        await conn.execute("UPDATE web_users SET email_verified = TRUE WHERE id = $1;", user["id"])
+        await conn.execute(
+            "DELETE FROM web_email_verifications WHERE token_hash = $1;", token_hash)
+    return aiohttp_web.json_response(
+        {"ok": True, "email_verified": True,
+         "message": "Email verified ✓ — this address is proven yours, so password resets to it can be trusted."},
+        headers=_web_chat_cors_headers())
+
+
+async def web_auth_verify_email_resend(request):
+    """A signed-in member asks for a fresh verification email."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return _web_error("Log in first.", 401)
+    email = (user.get("email") or "").strip()
+    if not email:
+        return _web_error("Add an email to your account first.", 400)
+    if user.get("email_verified"):
+        return aiohttp_web.json_response(
+            {"ok": True, "message": "Your email is already verified ✓"},
+            headers=_web_chat_cors_headers())
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    try:
+        await _queue_verify_email(user["id"], email)
+    except Exception as e:
+        print(f"Verify email resend failed for user {user['id']}: {e}")
+        return _web_error("That didn't send just now — try again in a moment.", 502)
+    return aiohttp_web.json_response(
+        {"ok": True, "message": f"Verification email sent to {email} — tap the link in it within 24 hours."},
+        headers=_web_chat_cors_headers())
 
 
 async def web_auth_forgot(request):
@@ -3420,7 +3560,7 @@ async def web_admin_mail_status(request):
         return _web_error("The site is still warming up — try again in a minute.", 503)
     async with DB_POOL.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT key, value FROM web_meta WHERE key IN ('mail_last_attempt', 'mail_last_result', 'gmail_refresh_token');")
+            "SELECT key, value FROM web_meta WHERE key IN ('mail_last_attempt', 'mail_last_result', 'gmail_refresh_token', 'verify_mail_last_attempt', 'verify_mail_last_result');")
     data = {r["key"]: r["value"] for r in rows}
     return aiohttp_web.json_response({
         "smtp_user_set": bool(os.environ.get("SITE_SMTP_USER")),
@@ -3428,6 +3568,8 @@ async def web_admin_mail_status(request):
         "gmail_api_connected": bool(data.get("gmail_refresh_token")) or bool(os.environ.get("GMAIL_REFRESH_TOKEN")),
         "last_attempt": data.get("mail_last_attempt"),
         "last_result": data.get("mail_last_result"),
+        "verify_last_attempt": data.get("verify_mail_last_attempt"),
+        "verify_last_result": data.get("verify_mail_last_result"),
     }, headers=_web_chat_cors_headers())
 
 
@@ -3776,7 +3918,7 @@ async def web_oauth_callback(request):
                 f"UPDATE web_users SET {id_col} = $2 WHERE id = $1;", link_user_id, pid)
             if email and email_verified:
                 await conn.execute(
-                    "UPDATE web_users SET email = $2 WHERE id = $1 AND (email IS NULL OR email = '');",
+                    "UPDATE web_users SET email = $2, email_verified = TRUE WHERE id = $1 AND (email IS NULL OR email = '');",
                     link_user_id, email)
             q = urllib.parse.urlencode({"linked": provider})
             return aiohttp_web.HTTPFound(f"{SITE_WEB_ORIGIN}/account?{q}")
@@ -3785,16 +3927,17 @@ async def web_oauth_callback(request):
             row = await conn.fetchrow("SELECT * FROM web_users WHERE LOWER(email) = $1;", email)
             if row is not None:
                 await conn.execute(
-                    f"UPDATE web_users SET {id_col} = $2 WHERE id = $1;", row["id"], pid)
+                    f"UPDATE web_users SET {id_col} = $2, email_verified = TRUE WHERE id = $1;", row["id"], pid)
         if row is None:
             username = await _oauth_unique_username(conn, seed)
             display_name = _clean_display_name(display, username)
             row = await conn.fetchrow(
-                f"""INSERT INTO web_users (username, display_name, password_hash, approved, email, {id_col})
-                    VALUES ($1, $2, $3, TRUE, $4, $5)
+                f"""INSERT INTO web_users (username, display_name, password_hash, approved, email, email_verified, {id_col})
+                    VALUES ($1, $2, $3, TRUE, $4, $5, $6)
                     RETURNING *;""",
                 username, display_name, _hash_password(secrets.token_urlsafe(24)),
-                email if (email and email_verified) else None, pid)
+                email if (email and email_verified) else None,
+                bool(email and email_verified), pid)
         user = dict(row)
     if user["is_owner"] and not user["owner_verified"]:
         return _oauth_fail("That door can't open the owner account.")
@@ -6066,6 +6209,10 @@ def build_web_chat_app():
     app.router.add_post("/auth/email", web_auth_set_email)
     app.router.add_options("/auth/email", web_chat_options)
     app.router.add_post("/auth/forgot", web_auth_forgot)
+    app.router.add_post("/auth/verify-email", web_auth_verify_email)
+    app.router.add_options("/auth/verify-email", web_chat_options)
+    app.router.add_post("/auth/verify-email/resend", web_auth_verify_email_resend)
+    app.router.add_options("/auth/verify-email/resend", web_chat_options)
     app.router.add_options("/auth/forgot", web_chat_options)
     app.router.add_post("/auth/reset", web_auth_reset)
     app.router.add_options("/auth/reset", web_chat_options)
