@@ -3060,11 +3060,47 @@ async def web_auth_forgot(request):
 
                 async def _send():
                     try:
-                        await asyncio.to_thread(_send_reset_email_sync, email, raw)
+                        sent = await asyncio.to_thread(_send_reset_email_sync, email, raw)
+                        result = "ok" if sent else "env-missing"
+                    except Exception as e:
+                        result = f"error: {type(e).__name__}: {e}"[:300]
+                    print(f"[mail] reset email to {email}: {result}")
+                    try:
+                        async with DB_POOL.acquire() as conn2:
+                            await conn2.execute(
+                                "INSERT INTO web_meta (key, value) VALUES ('mail_last_attempt', $1) "
+                                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+                                time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
+                            await conn2.execute(
+                                "INSERT INTO web_meta (key, value) VALUES ('mail_last_result', $1) "
+                                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;", result)
                     except Exception:
                         pass
                 asyncio.create_task(_send())
     return aiohttp_web.json_response(generic, headers=_web_chat_cors_headers())
+
+
+async def web_admin_mail_status(request):
+    """Admin-only: whether the mail settings are loaded, and what
+    happened the last time the site tried to send a reset email, so
+    mail problems can be diagnosed instead of failing silently."""
+    user = await _web_auth_user(request)
+    if not user:
+        return _web_error("Log in first.", 401)
+    if not _is_admin(user):
+        return _web_error("Only Fire Phoenix and his administrators can see this.", 403)
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    async with DB_POOL.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key, value FROM web_meta WHERE key IN ('mail_last_attempt', 'mail_last_result');")
+    data = {r["key"]: r["value"] for r in rows}
+    return aiohttp_web.json_response({
+        "smtp_user_set": bool(os.environ.get("SITE_SMTP_USER")),
+        "smtp_pass_set": bool(os.environ.get("SITE_SMTP_PASS")),
+        "last_attempt": data.get("mail_last_attempt"),
+        "last_result": data.get("mail_last_result"),
+    }, headers=_web_chat_cors_headers())
 
 
 async def web_auth_reset(request):
@@ -5470,6 +5506,7 @@ def build_web_chat_app():
     app.router.add_post("/auth/admin/post-action", web_admin_post_action)
     app.router.add_options("/auth/admin/post-action", web_chat_options)
     app.router.add_get("/auth/admin/members", web_admin_members)
+    app.router.add_get("/auth/admin/mail-status", web_admin_mail_status)
     app.router.add_options("/auth/admin/members", web_chat_options)
     app.router.add_get("/auth/admin/contacts", web_admin_contacts)
     app.router.add_options("/auth/admin/contacts", web_chat_options)
