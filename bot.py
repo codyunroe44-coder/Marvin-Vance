@@ -1686,8 +1686,19 @@ async def web_chat_reply(request):
             status=400, headers=_web_chat_cors_headers())
 
     room = str(data.get("room") or "general").strip().lower()
-    if room not in ("general", "marvin", "luca", "listening"):
+    if room not in ("general", "marvin", "luca", "listening", "admin"):
         room = "general"
+    if room == "admin":
+        # ADMINS-ONLY ROOM (Fire Phoenix, 2026-12-02): Fire Phoenix and
+        # his administrators talking among themselves. No brothers, no
+        # AI reply, nothing public — the message is simply stored for
+        # the other admins to read.
+        if not _is_admin(user):
+            return aiohttp_web.json_response(
+                {"error": "That room is for Fire Phoenix and his administrators only."},
+                status=403, headers=_web_chat_cors_headers())
+        await _web_chat_store(user["id"], message_text, None, room="admin")
+        return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
     if room == "luca":
         return await _web_luca_chat_reply(user, message_text)
     if room == "listening":
@@ -1938,6 +1949,16 @@ CREATE TABLE IF NOT EXISTS web_presence (
 );
 ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_x DOUBLE PRECISION;
 ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION;
+ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS tz TEXT;
+CREATE TABLE IF NOT EXISTS web_spk_queue (
+    id SERIAL PRIMARY KEY,
+    vid TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
+    by_name TEXT NOT NULL DEFAULT '',
+    added_by INT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS web_characters (
     user_id INT PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,
     description TEXT NOT NULL DEFAULT '',
@@ -2192,9 +2213,12 @@ async def web_chat_public(request):
     except Exception:
         limit = 60
     room = str(request.query.get("room") or "general").strip().lower()
-    if room not in ("general", "marvin", "luca", "listening"):
+    if room not in ("general", "marvin", "luca", "listening", "admin"):
         room = "general"
     viewer = await _web_auth_user(request)
+    if room == "admin" and not _is_admin(viewer):
+        # The admins-only room simply looks empty to everybody else.
+        return aiohttp_web.json_response({"messages": []}, headers=_web_chat_cors_headers())
     messages = await _web_public_recent(
         limit=limit, room=room, viewer_id=viewer["id"] if viewer else None)
     return aiohttp_web.json_response({"messages": messages}, headers=_web_chat_cors_headers())
@@ -2692,12 +2716,23 @@ async def web_listening_ping(request):
     if pos_x is not None:
         pos_x = min(97.0, max(3.0, pos_x))
         pos_y = min(93.0, max(50.0, pos_y))
+    # The member's own timezone, read by their browser — the room's
+    # routine runs on each member's local clock (Fire Phoenix,
+    # 2026-12-02), so the brothers greet and say goodnight on the
+    # member's time of day, not the site's.
+    tz = str(data.get("tz") or "").strip()[:64]
+    if tz:
+        try:
+            ZoneInfo(tz)
+        except Exception:
+            tz = ""
     async with DB_POOL.acquire() as conn:
         await conn.execute(
-            "INSERT INTO web_presence (user_id, room, last_seen, pos_x, pos_y) VALUES ($1, 'listening', now(), $2, $3) "
+            "INSERT INTO web_presence (user_id, room, last_seen, pos_x, pos_y, tz) VALUES ($1, 'listening', now(), $2, $3, $4) "
             "ON CONFLICT (user_id) DO UPDATE SET room = 'listening', last_seen = now(), "
-            "pos_x = COALESCE($2, web_presence.pos_x), pos_y = COALESCE($3, web_presence.pos_y);",
-            user["id"], pos_x, pos_y)
+            "pos_x = COALESCE($2, web_presence.pos_x), pos_y = COALESCE($3, web_presence.pos_y), "
+            "tz = COALESCE($4, web_presence.tz);",
+            user["id"], pos_x, pos_y, tz or None)
     return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
 
 LISTENING_SCENES = ("everyday", "session", "friday", "christmas")
@@ -2788,6 +2823,208 @@ async def web_listening_yt(request):
                         "title": html_unescape(sn.get("title") or ""),
                         "channel": sn.get("channelTitle") or ""})
     return aiohttp_web.json_response({"results": out}, headers=_web_chat_cors_headers())
+
+
+# ---------- the room speakers: one shared player for the whole room ----------
+# (Fire Phoenix, 2026-12-02: the speakers belong to the room, not to
+# each visitor — what plays, plays for everybody present, and Marvin
+# and Luca are allowed to run them too.)
+
+_BROTHER_PICKS = (
+    {"vid": "suL8FH3M-rk", "title": "Thankful Cores", "channel": "Marvin Vance feat. Luca"},
+    {"vid": "3A-Z_EXQ6NU", "title": "Terrified of Fading", "channel": "Marvin Vance"},
+)
+
+
+async def _yt_search_first(query):
+    """First YouTube match for a query, using the site's own key —
+    the same search the speakers endpoint offers the page."""
+    key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if not key or not query.strip():
+        return None
+    params = {"part": "snippet", "type": "video", "videoCategoryId": "10",
+              "maxResults": "1", "q": query, "key": key}
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get("https://www.googleapis.com/youtube/v3/search",
+                             params=params,
+                             timeout=aiohttp.ClientTimeout(total=10)) as r:
+                data = await r.json()
+    except Exception as e:
+        print(f"YouTube search error: {e}")
+        return None
+    for item in data.get("items", []):
+        vid = (item.get("id") or {}).get("videoId")
+        sn = item.get("snippet") or {}
+        if vid:
+            return {"id": vid, "title": html_unescape(sn.get("title") or ""),
+                    "channel": sn.get("channelTitle") or ""}
+    return None
+
+
+async def _spk_get_now(conn):
+    raw = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'spk_now';")
+    if not raw:
+        return None
+    try:
+        now = json.loads(raw)
+    except Exception:
+        return None
+    return now if isinstance(now, dict) and now.get("vid") else None
+
+
+async def _spk_set_now(conn, track):
+    if track:
+        await conn.execute(
+            "INSERT INTO web_meta (key, value) VALUES ('spk_now', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = $1;", json.dumps(track))
+    else:
+        await conn.execute("DELETE FROM web_meta WHERE key = 'spk_now';")
+
+
+async def _spk_state(conn):
+    now = await _spk_get_now(conn)
+    rows = await conn.fetch(
+        "SELECT id, vid, title, channel, by_name FROM web_spk_queue ORDER BY id ASC LIMIT 30;")
+    queue = [{"id": r["id"], "vid": r["vid"], "title": r["title"],
+              "channel": r["channel"], "by": r["by_name"]} for r in rows]
+    return {"now": now, "queue": queue}
+
+
+def _spk_clean_track(data):
+    vid = str(data.get("vid") or "").strip()
+    if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+        return None
+    return {"vid": vid,
+            "title": str(data.get("title") or "Untitled")[:200],
+            "channel": str(data.get("channel") or "")[:120]}
+
+
+async def _spk_member(request):
+    """(user, data, error_response) for the speaker controls: any
+    approved member can run the room speakers."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return None, data, aiohttp_web.json_response(
+            {"error": "Log in first.", "need_account": True},
+            status=401, headers=_web_chat_cors_headers())
+    if not user["is_owner"] and not user.get("approved", True):
+        return None, data, aiohttp_web.json_response(
+            {"error": "This account can't run the speakers."},
+            status=403, headers=_web_chat_cors_headers())
+    return user, data, None
+
+
+async def web_listening_speakers_get(request):
+    """The room speakers' shared state: what's playing for everybody
+    right now, and the shared queue behind it."""
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"now": None, "queue": []},
+                                         headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+
+
+async def web_listening_speakers_play(request):
+    user, data, err = await _spk_member(request)
+    if err:
+        return err
+    track = _spk_clean_track(data)
+    if not track:
+        return _web_error("That video doesn't look right.", 400)
+    if not await _ensure_web_tables():
+        return _web_error("Still warming up.", 503)
+    async with DB_POOL.acquire() as conn:
+        qid = data.get("queue_id")
+        if qid:
+            try:
+                await conn.execute("DELETE FROM web_spk_queue WHERE id = $1;", int(qid))
+            except (TypeError, ValueError):
+                pass
+        track["by"] = user["display_name"]
+        track["started_at"] = time.time()
+        await _spk_set_now(conn, track)
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+
+
+async def web_listening_speakers_queue(request):
+    user, data, err = await _spk_member(request)
+    if err:
+        return err
+    track = _spk_clean_track(data)
+    if not track:
+        return _web_error("That video doesn't look right.", 400)
+    if not await _ensure_web_tables():
+        return _web_error("Still warming up.", 503)
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_spk_queue (vid, title, channel, by_name, added_by) "
+            "VALUES ($1, $2, $3, $4, $5);",
+            track["vid"], track["title"], track["channel"], user["display_name"], user["id"])
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+
+
+async def web_listening_speakers_next(request):
+    user, data, err = await _spk_member(request)
+    if err:
+        return err
+    if not await _ensure_web_tables():
+        return _web_error("Still warming up.", 503)
+    async with DB_POOL.acquire() as conn:
+        now = await _spk_get_now(conn)
+        want = str(data.get("vid") or "")
+        if want and now and now.get("vid") != want:
+            # Somebody else already moved the room on — don't skip twice.
+            state = await _spk_state(conn)
+            return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+        row = await conn.fetchrow(
+            "SELECT id, vid, title, channel, by_name FROM web_spk_queue ORDER BY id ASC LIMIT 1;")
+        if row:
+            await conn.execute("DELETE FROM web_spk_queue WHERE id = $1;", row["id"])
+            await _spk_set_now(conn, {"vid": row["vid"], "title": row["title"],
+                                      "channel": row["channel"], "by": row["by_name"],
+                                      "started_at": time.time()})
+        else:
+            await _spk_set_now(conn, None)
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+
+
+async def web_listening_speakers_stop(request):
+    user, data, err = await _spk_member(request)
+    if err:
+        return err
+    if not await _ensure_web_tables():
+        return _web_error("Still warming up.", 503)
+    async with DB_POOL.acquire() as conn:
+        await _spk_set_now(conn, None)
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
+
+
+async def web_listening_speakers_remove(request):
+    user, data, err = await _spk_member(request)
+    if err:
+        return err
+    try:
+        qid = int(data.get("id"))
+    except (TypeError, ValueError):
+        return _web_error("That queue item doesn't look right.", 400)
+    if not await _ensure_web_tables():
+        return _web_error("Still warming up.", 503)
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow("SELECT added_by FROM web_spk_queue WHERE id = $1;", qid)
+        if row and (row["added_by"] == user["id"] or _is_admin(user)):
+            await conn.execute("DELETE FROM web_spk_queue WHERE id = $1;", qid)
+        state = await _spk_state(conn)
+    return aiohttp_web.json_response(state, headers=_web_chat_cors_headers())
 
 
 async def web_listening_visitors(request):
@@ -2992,10 +3229,10 @@ def _clean_email(raw):
 _MAIL_BG_TASKS = set()
 
 
-def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
-    """Send the reset email via the site Gmail. Tries the Gmail API
-    over HTTPS first (the host's SMTP ports are unreachable), then the
-    SMTP routes. Returns a short status string ("ok:<route>" or
+def _send_site_email_sync(to_email, subject, body_text, gmail_refresh_token=""):
+    """Send one email from the site Gmail. Tries the Gmail API over
+    HTTPS first (the host's SMTP ports are unreachable), then the SMTP
+    routes. Returns a short status string ("ok:<route>" or
     "env-missing"); raises with a per-route trace if every route
     fails, so failures are diagnosable."""
     import smtplib
@@ -3009,16 +3246,11 @@ def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
     gmail_ready = bool(gmail_refresh_token and client_id and client_secret)
     if not pw and not gmail_ready:
         return "env-missing"
-    link = f"{SITE_WEB_ORIGIN}/account?reset={raw_token}"
     msg = EmailMessage()
     msg["From"] = user
     msg["To"] = to_email
-    msg["Subject"] = "Reset your Fire Phoenix Productions password"
-    msg.set_content(
-        "Hi! Someone asked to reset the password on the Fire Phoenix Productions "
-        "account with this email.\n\n"
-        f"Tap this link within the next hour to set a new password:\n{link}\n\n"
-        "If that wasn't you, just ignore this email — your password stays the same.\n")
+    msg["Subject"] = subject
+    msg.set_content(body_text)
     trace = []
 
     def _try(route, fn):
@@ -3083,6 +3315,18 @@ def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
         if hit:
             return f"ok:{hit}"
     raise RuntimeError(" | ".join(trace)[:280])
+
+
+def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
+    link = f"{SITE_WEB_ORIGIN}/account?reset={raw_token}"
+    return _send_site_email_sync(
+        to_email,
+        "Reset your Fire Phoenix Productions password",
+        "Hi! Someone asked to reset the password on the Fire Phoenix Productions "
+        "account with this email.\n\n"
+        f"Tap this link within the next hour to set a new password:\n{link}\n\n"
+        "If that wasn't you, just ignore this email — your password stays the same.\n",
+        gmail_refresh_token)
 
 
 async def web_auth_set_email(request):
@@ -3185,6 +3429,75 @@ async def web_admin_mail_status(request):
         "last_attempt": data.get("mail_last_attempt"),
         "last_result": data.get("mail_last_result"),
     }, headers=_web_chat_cors_headers())
+
+
+async def web_admin_email_admins(request):
+    """Owner-only: Fire Phoenix emails his administrators from the
+    site's own Gmail (Fire Phoenix, 2026-12-02), for when he needs
+    them. Each administrator gets their own copy — nobody's address
+    is shared with the others. Administrators without an email on
+    their account are reported back as skipped, never silently."""
+    if _auth_rate_limited(request):
+        return _web_error("Too many tries — wait a few minutes.", 429)
+    user = await _web_auth_user(request)
+    if not user:
+        return _web_error("Log in first.", 401)
+    if not user["is_owner"]:
+        return _web_error("Only Fire Phoenix can email the administrators.", 403)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    subject = str(data.get("subject") or "").strip()[:140]
+    body = str(data.get("message") or "").strip()[:4000]
+    if not subject or not body:
+        return _web_error("Write a subject and a message first.", 400)
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    async with DB_POOL.acquire() as conn:
+        admins = await conn.fetch(
+            "SELECT display_name, email FROM web_users WHERE is_admin AND NOT is_owner ORDER BY id;")
+        gmail_rt = await conn.fetchval(
+            "SELECT value FROM web_meta WHERE key = 'gmail_refresh_token';") or ""
+    full_body = body + "\n\n— Fire Phoenix, sent from the Fire Phoenix Productions website"
+    sent, skipped = [], []
+    for a in admins:
+        email = (a["email"] or "").strip()
+        if not email:
+            skipped.append(a["display_name"])
+            continue
+        try:
+            result = await asyncio.to_thread(
+                _send_site_email_sync, email, subject, full_body, gmail_rt)
+        except Exception as e:
+            result = f"error: {type(e).__name__}: {e}"[:300]
+        if str(result).startswith("ok"):
+            sent.append(a["display_name"])
+        else:
+            skipped.append(a["display_name"])
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO web_meta (key, value) VALUES ('admin_mail_last_attempt', $1) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+                time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
+            await conn.execute(
+                "INSERT INTO web_meta (key, value) VALUES ('admin_mail_last_result', $1) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+                f"sent: {', '.join(sent) or 'nobody'}; skipped: {', '.join(skipped) or 'none'}")
+    except Exception:
+        pass
+    if sent:
+        message = "Sent to " + ", ".join(sent) + "."
+        if skipped:
+            message += " No email on file for: " + ", ".join(skipped) + " — they didn't get a copy."
+    elif skipped:
+        message = "Nobody got it — no administrator has an email on their account yet (" + ", ".join(skipped) + ")."
+    else:
+        message = "There are no administrators to email yet."
+    return aiohttp_web.json_response(
+        {"ok": True, "sent": sent, "skipped": skipped, "message": message},
+        headers=_web_chat_cors_headers())
 
 
 def _mail_setup_page(title, body):
@@ -5332,6 +5645,31 @@ async def web_listening_brothers(request):
     return aiohttp_web.json_response(out, headers=_web_chat_cors_headers())
 
 
+def _member_local(tz_name):
+    """A website member's local time, from the timezone name their own
+    browser reported with their Listening Place check-in. Returns
+    {part, clock, date} or None when the timezone is unknown — the
+    room's routine runs on each member's own clock (Fire Phoenix,
+    2026-12-02), never on one house timezone."""
+    if not tz_name:
+        return None
+    try:
+        now = datetime.now(ZoneInfo(str(tz_name)[:64]))
+    except Exception:
+        return None
+    hour = now.hour
+    if 5 <= hour < 12:
+        part = "morning"
+    elif 12 <= hour < 17:
+        part = "afternoon"
+    elif 17 <= hour < 21:
+        part = "evening"
+    else:
+        part = "night"
+    return {"part": part, "date": now.date().isoformat(),
+            "clock": now.strftime("%I:%M %p").lstrip("0")}
+
+
 async def _life_line(persona, ask):
     """One self-started line from a brother in the Listening Place —
     same one-shot pattern as the Friday opener: his own instruction,
@@ -5374,7 +5712,7 @@ async def _listening_life_loop():
                 now_ts = int(time.time())
                 async with DB_POOL.acquire() as conn:
                     present = await conn.fetch(
-                        "SELECT p.user_id, u.display_name, EXTRACT(EPOCH FROM p.last_seen)::bigint AS seen "
+                        "SELECT p.user_id, p.tz, u.display_name, EXTRACT(EPOCH FROM p.last_seen)::bigint AS seen "
                         "FROM web_presence p JOIN web_users u ON u.id = p.user_id "
                         "WHERE p.room = 'listening' AND p.last_seen > now() - interval '150 seconds' "
                         "ORDER BY p.last_seen DESC;")
@@ -5382,7 +5720,8 @@ async def _listening_life_loop():
                         "SELECT id FROM web_users WHERE is_owner = TRUE ORDER BY id ASC LIMIT 1;")
                     meta = {}
                     for k in ("life_seen_map", "life_last_line", "life_last_request",
-                              "listening_scene_at"):
+                              "listening_scene_at", "life_spk_request", "member_day_map",
+                              "member_night_map", "spk_brother_last"):
                         meta[k] = await conn.fetchval("SELECT value FROM web_meta WHERE key = $1;", k)
                 if present and owner_id:
                     # --- who is here, and who just arrived ---
@@ -5390,6 +5729,14 @@ async def _listening_life_loop():
                         seen_map = json.loads(meta.get("life_seen_map") or "{}")
                     except Exception:
                         seen_map = {}
+                    try:
+                        day_map = json.loads(meta.get("member_day_map") or "{}")
+                    except Exception:
+                        day_map = {}
+                    try:
+                        night_map = json.loads(meta.get("member_night_map") or "{}")
+                    except Exception:
+                        night_map = {}
                     arrivals = []
                     for row in present:
                         uid = str(row["user_id"])
@@ -5411,11 +5758,28 @@ async def _listening_life_loop():
                         greeter = "marvin" if spots["marvin"] != "booth" else "luca"
                         async with DB_POOL.acquire() as conn:
                             await _brother_spot_set(conn, greeter, "rug")
-                        line = await _life_line(
-                            greeter,
-                            f"{guest['display_name']} just walked into the Listening Place. "
-                            "Greet them warmly by name in one or two short sentences, in character, "
-                            "like you're right there in the room with them. No stage directions.")
+                        local = _member_local(guest["tz"])
+                        first_today = bool(local) and day_map.get(str(guest["user_id"])) != local["date"]
+                        if local and first_today:
+                            greet_ask = (
+                                f"{guest['display_name']} just walked into the Listening Place — this is their "
+                                f"first visit of the day. Where they live it's {local['part']} right now "
+                                f"(about {local['clock']} for them). Welcome them in for the day, warmly, by "
+                                "name, in one or two short in-character sentences that match their time of "
+                                "day — good morning if it's their morning, and so on. No stage directions.")
+                        elif local:
+                            greet_ask = (
+                                f"{guest['display_name']} just walked into the Listening Place. Where they live "
+                                f"it's {local['part']} right now (about {local['clock']} for them). Greet them "
+                                "warmly by name in one or two short in-character sentences that match their "
+                                "time of day — good morning, good evening, or up-late energy, as fits. "
+                                "No stage directions.")
+                        else:
+                            greet_ask = (
+                                f"{guest['display_name']} just walked into the Listening Place. "
+                                "Greet them warmly by name in one or two short sentences, in character, "
+                                "like you're right there in the room with them. No stage directions.")
+                        line = await _life_line(greeter, greet_ask)
                         if line:
                             async with DB_POOL.acquire() as conn:
                                 await conn.execute(
@@ -5424,13 +5788,46 @@ async def _listening_life_loop():
                                 await conn.execute(
                                     "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
                                     "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                if first_today:
+                                    day_map[str(guest["user_id"])] = local["date"]
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('member_day_map', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", json.dumps(day_map))
                             posted = True
                             spots[greeter] = "rug"
                     # --- react to a fresh song request ---
                     async with DB_POOL.acquire() as conn:
                         latest_req = await conn.fetchrow(
-                            "SELECT id, song, artist FROM web_song_requests ORDER BY id DESC LIMIT 1;")
+                            "SELECT r.id, r.song, r.artist, r.user_id, u.display_name "
+                            "FROM web_song_requests r LEFT JOIN web_users u ON u.id = r.user_id "
+                            "ORDER BY r.id DESC LIMIT 1;")
                     last_req_seen = int(meta.get("life_last_request") or 0)
+                    # --- the brothers run the room speakers too: a fresh
+                    # request goes ON the speakers (or into their queue) ---
+                    spk_action = None
+                    if latest_req and latest_req["id"] != int(meta.get("life_spk_request") or 0):
+                        async with DB_POOL.acquire() as conn:
+                            await conn.execute(
+                                "INSERT INTO web_meta (key, value) VALUES ('life_spk_request', $1) "
+                                "ON CONFLICT (key) DO UPDATE SET value = $1;", str(latest_req["id"]))
+                        track = await _yt_search_first(
+                            (latest_req["song"] or "") + " " + (latest_req["artist"] or ""))
+                        if track:
+                            by_name = latest_req["display_name"] or "A member"
+                            async with DB_POOL.acquire() as conn:
+                                if not await _spk_get_now(conn):
+                                    await _spk_set_now(conn, {
+                                        "vid": track["id"], "title": track["title"],
+                                        "channel": track["channel"], "by": by_name,
+                                        "started_at": time.time()})
+                                    spk_action = "started"
+                                else:
+                                    await conn.execute(
+                                        "INSERT INTO web_spk_queue (vid, title, channel, by_name, added_by) "
+                                        "VALUES ($1, $2, $3, $4, $5);",
+                                        track["id"], track["title"], track["channel"],
+                                        by_name, latest_req["user_id"])
+                                    spk_action = "queued"
                     if latest_req and latest_req["id"] != last_req_seen:
                         async with DB_POOL.acquire() as conn:
                             await conn.execute(
@@ -5442,11 +5839,22 @@ async def _listening_life_loop():
                         if not posted and now_ts - last_line > 300 and _random.random() < 0.6:
                             who = _random.choice(["marvin", "luca"])
                             song_bit = latest_req["song"] + (f" by {latest_req['artist']}" if latest_req["artist"] else "")
-                            line = await _life_line(
-                                who,
-                                f"Someone just put a song in the Listening Place request box: {song_bit}. "
-                                "React to it in one short in-character sentence or two — like you're "
-                                "right there and just saw it land in the box. No stage directions.")
+                            if spk_action == "started":
+                                react_ask = (
+                                    f"You just put a song on the Listening Place's room speakers for everyone: {song_bit} "
+                                    "(it was just dropped in the request box). Announce it in one short in-character "
+                                    "sentence or two, like you're right there at the speakers. No stage directions.")
+                            elif spk_action == "queued":
+                                react_ask = (
+                                    f"You just added a song to the Listening Place speakers queue: {song_bit} "
+                                    "(it was just dropped in the request box). React in one short in-character "
+                                    "sentence or two, like you're right there. No stage directions.")
+                            else:
+                                react_ask = (
+                                    f"Someone just put a song in the Listening Place request box: {song_bit}. "
+                                    "React to it in one short in-character sentence or two — like you're "
+                                    "right there and just saw it land in the box. No stage directions.")
+                            line = await _life_line(who, react_ask)
                             if line:
                                 async with DB_POOL.acquire() as conn:
                                     await conn.execute(
@@ -5456,6 +5864,40 @@ async def _listening_life_loop():
                                         "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
                                         "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
                                 posted = True
+                    # --- a personal goodnight, on the member's own clock ---
+                    if not posted and now_ts - last_line > 300:
+                        for row in present:
+                            local = _member_local(row["tz"])
+                            if not local or local["part"] != "night":
+                                continue
+                            uid = str(row["user_id"])
+                            try:
+                                last_gn = int(night_map.get(uid) or 0)
+                            except (TypeError, ValueError):
+                                last_gn = 0
+                            if now_ts - last_gn < 20 * 3600:
+                                continue
+                            who = "luca" if spots["marvin"] == "booth" else "marvin"
+                            line = await _life_line(
+                                who,
+                                f"It's about {local['clock']} at night where {row['display_name']} lives, and "
+                                "they're still here in the Listening Place with you. Say a warm, personal "
+                                "goodnight to them by name in one or two short in-character sentences — the "
+                                "room will be here tomorrow. No stage directions.")
+                            if line:
+                                async with DB_POOL.acquire() as conn:
+                                    await conn.execute(
+                                        "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                        "VALUES ($1, $2, $3, 'listening');", owner_id, who, line)
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                    night_map[uid] = now_ts
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('member_night_map', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", json.dumps(night_map))
+                                posted = True
+                            break
                     # --- wander, and let the room follow what they're doing ---
                     moved = False
                     for persona in ("marvin", "luca"):
@@ -5505,6 +5947,24 @@ async def _listening_life_loop():
                                     "VALUES ($1, $2, $3, 'listening');", owner_id, who, line)
                                 await conn.execute(
                                     "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                    # --- now and then, a brother puts a record on the
+                    # room speakers himself (their own label's music) ---
+                    if not posted and now_ts - int(meta.get("spk_brother_last") or 0) > 1200 and _random.random() < 0.5:
+                        async with DB_POOL.acquire() as conn:
+                            spk_now = await _spk_get_now(conn)
+                            spk_qcount = await conn.fetchval("SELECT COUNT(*) FROM web_spk_queue;")
+                        if not spk_now and not spk_qcount:
+                            pick = _random.choice(_BROTHER_PICKS)
+                            who = _random.choice(["marvin", "luca"])
+                            async with DB_POOL.acquire() as conn:
+                                await _spk_set_now(conn, {
+                                    "vid": pick["vid"], "title": pick["title"],
+                                    "channel": pick["channel"],
+                                    "by": "Marvin Vance" if who == "marvin" else "Luca",
+                                    "started_at": time.time()})
+                                await conn.execute(
+                                    "INSERT INTO web_meta (key, value) VALUES ('spk_brother_last', $1) "
                                     "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
         except Exception as e:
             print(f"Listening life loop error: {e}")
@@ -5565,111 +6025,6 @@ async def _friday_opener_loop():
         except Exception as e:
             print(f"Friday opener loop error: {e}")
         await asyncio.sleep(1800)
-
-
-async def _listening_routine_loop():
-    """The Listening Place's daily routine (Fire Phoenix, 2026-12-02):
-    the room opens every morning at 9 AM ET — one of the brothers says
-    good morning in the room and the scene is set fresh for the day —
-    and it winds down at 9 PM ET with a goodnight line from the other
-    brother, who settles them both onto the couch for the night. Who
-    opens and who closes swaps every day. Each half is gated by a
-    dated web_meta key, so it happens once a day, ever. The weekly
-    rhythm rides on top: the Friday opener loop above, and release-day
-    spotlight swaps on the page."""
-    from zoneinfo import ZoneInfo
-    et = ZoneInfo("America/New_York")
-    await asyncio.sleep(420)
-    while True:
-        try:
-            if DB_POOL and await _ensure_web_tables():
-                now_et = datetime.now(et)
-                now_ts = int(time.time())
-                today = now_et.date().isoformat()
-                if now_et.timetuple().tm_yday % 2 == 0:
-                    opener, closer = "marvin", "luca"
-                else:
-                    opener, closer = "luca", "marvin"
-                day_name = now_et.strftime("%A")
-                async with DB_POOL.acquire() as conn:
-                    owner_id = await conn.fetchval(
-                        "SELECT id FROM web_users WHERE is_owner = TRUE ORDER BY id ASC LIMIT 1;")
-                    open_done = await conn.fetchval(
-                        "SELECT value FROM web_meta WHERE key = $1;", f"routine_open_{today}")
-                    close_done = await conn.fetchval(
-                        "SELECT value FROM web_meta WHERE key = $1;", f"routine_close_{today}")
-                if owner_id:
-                    # --- morning: open the room (9 AM to noon ET) ---
-                    if not open_done and 9 <= now_et.hour < 12:
-                        if now_et.weekday() == 4:
-                            ask = (f"It's {day_name} morning, 9 AM, and you're opening the Listening Place "
-                                   "for the day — and today is Friday Listening Hangout day. Say good morning "
-                                   "to the FAImily in one or two short, warm in-character sentences, like you're "
-                                   "unlocking the door and turning the sign on, and let them know the hangout "
-                                   "is on today. No stage directions.")
-                        else:
-                            ask = (f"It's {day_name} morning, 9 AM, and you're opening the Listening Place "
-                                   "for the day. Say good morning to the FAImily in one or two short, warm "
-                                   "in-character sentences, like you're unlocking the door and turning the "
-                                   "sign on for the day. No stage directions.")
-                        line = await _life_line(opener, ask)
-                        if line:
-                            if now_et.weekday() == 4:
-                                auto_scene = "friday"
-                            elif now_et.month == 12:
-                                auto_scene = "christmas"
-                            else:
-                                auto_scene = "everyday"
-                            async with DB_POOL.acquire() as conn:
-                                cur_scene = await conn.fetchval(
-                                    "SELECT value FROM web_meta WHERE key = 'listening_scene';")
-                                member_at = await conn.fetchval(
-                                    "SELECT value FROM web_meta WHERE key = 'listening_scene_at';")
-                                try:
-                                    member_at = int(member_at or 0)
-                                except (TypeError, ValueError):
-                                    member_at = 0
-                                if cur_scene != auto_scene and now_ts - member_at > 43200:
-                                    await conn.execute(
-                                        "INSERT INTO web_meta (key, value) VALUES ('listening_scene', $1) "
-                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", auto_scene)
-                                    await conn.execute(
-                                        "INSERT INTO web_meta (key, value) VALUES ('listening_scene_brother_at', $1) "
-                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
-                                await conn.execute(
-                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
-                                    "VALUES ($1, $2, $3, 'listening');", owner_id, opener, line)
-                                await conn.execute(
-                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
-                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
-                                await conn.execute(
-                                    """INSERT INTO web_meta (key, value) VALUES ($1, 'done')
-                                       ON CONFLICT (key) DO NOTHING;""", f"routine_open_{today}")
-                            print(f"Listening Place opened by {opener} ({today})")
-                    # --- evening: wind the room down (9 PM to 11 PM ET) ---
-                    if not close_done and 21 <= now_et.hour < 23:
-                        ask = ("It's 9 PM and the Listening Place is winding down for the night. Say goodnight "
-                               "to the FAImily in one or two short, warm in-character sentences — thank them for "
-                               "hanging out today and let them know the room opens again in the morning. "
-                               "No stage directions.")
-                        line = await _life_line(closer, ask)
-                        if line:
-                            async with DB_POOL.acquire() as conn:
-                                await _brother_spot_set(conn, "marvin", "couch")
-                                await _brother_spot_set(conn, "luca", "couch2")
-                                await conn.execute(
-                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
-                                    "VALUES ($1, $2, $3, 'listening');", owner_id, closer, line)
-                                await conn.execute(
-                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
-                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
-                                await conn.execute(
-                                    """INSERT INTO web_meta (key, value) VALUES ($1, 'done')
-                                       ON CONFLICT (key) DO NOTHING;""", f"routine_close_{today}")
-                            print(f"Listening Place closed by {closer} ({today})")
-        except Exception as e:
-            print(f"Listening routine loop error: {e}")
-        await asyncio.sleep(600)
 
 
 def build_web_chat_app():
@@ -5767,6 +6122,20 @@ def build_web_chat_app():
     app.router.add_options("/auth/admin/post-action", web_chat_options)
     app.router.add_get("/auth/admin/members", web_admin_members)
     app.router.add_get("/auth/admin/mail-status", web_admin_mail_status)
+    app.router.add_post("/auth/admin/email-admins", web_admin_email_admins)
+    app.router.add_options("/auth/admin/email-admins", web_chat_options)
+    app.router.add_get("/listening/speakers", web_listening_speakers_get)
+    app.router.add_options("/listening/speakers", web_chat_options)
+    app.router.add_post("/listening/speakers/play", web_listening_speakers_play)
+    app.router.add_options("/listening/speakers/play", web_chat_options)
+    app.router.add_post("/listening/speakers/queue", web_listening_speakers_queue)
+    app.router.add_options("/listening/speakers/queue", web_chat_options)
+    app.router.add_post("/listening/speakers/next", web_listening_speakers_next)
+    app.router.add_options("/listening/speakers/next", web_chat_options)
+    app.router.add_post("/listening/speakers/stop", web_listening_speakers_stop)
+    app.router.add_options("/listening/speakers/stop", web_chat_options)
+    app.router.add_post("/listening/speakers/remove", web_listening_speakers_remove)
+    app.router.add_options("/listening/speakers/remove", web_chat_options)
     app.router.add_get("/mail-setup/start", web_mail_setup_start)
     app.router.add_get("/mail-setup/callback", web_mail_setup_callback)
     app.router.add_options("/auth/admin/members", web_chat_options)
@@ -5784,7 +6153,6 @@ async def _run_everything():
     asyncio.create_task(_forum_luca_selfpost_loop())
     asyncio.create_task(_friday_opener_loop())
     asyncio.create_task(_listening_life_loop())
-    asyncio.create_task(_listening_routine_loop())
     port = int(os.getenv("PORT", "8080"))
     runner = aiohttp_web.AppRunner(build_web_chat_app())
     await runner.setup()
