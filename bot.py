@@ -9,6 +9,7 @@ import uuid
 import hashlib
 import hmac
 import secrets
+import urllib.parse
 from html.parser import HTMLParser
 from html import unescape as html_unescape
 from datetime import datetime
@@ -1963,6 +1964,24 @@ ALTER TABLE web_users ADD COLUMN IF NOT EXISTS verified_identity TEXT;
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS approved BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS discord_identity TEXT;
 ALTER TABLE web_users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE web_users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE web_users ADD COLUMN IF NOT EXISTS google_sub TEXT;
+ALTER TABLE web_users ADD COLUMN IF NOT EXISTS discord_oauth_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS web_users_email_idx ON web_users (LOWER(email)) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS web_users_google_idx ON web_users (google_sub) WHERE google_sub IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS web_users_discord_oauth_idx ON web_users (discord_oauth_id) WHERE discord_oauth_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS web_password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id INT NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,
+    expires_at DOUBLE PRECISION NOT NULL,
+    used BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS web_oauth_states (
+    state TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    user_id INT,
+    expires_at DOUBLE PRECISION NOT NULL
+);
 CREATE TABLE IF NOT EXISTS web_discord_codes (
     user_id INT PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,
     discord_id BIGINT NOT NULL,
@@ -2073,7 +2092,8 @@ async def _user_for_token(request, data):
     async with DB_POOL.acquire() as conn:
         row = await conn.fetchrow(
             """SELECT u.id, u.username, u.display_name, u.is_owner, u.owner_verified, u.verified_identity,
-                      u.approved, u.discord_identity, u.is_admin, u.avatar, u.about_me, u.welcomed
+                      u.approved, u.discord_identity, u.is_admin, u.avatar, u.about_me, u.welcomed,
+                      u.email, u.google_sub, u.discord_oauth_id
                FROM web_sessions s JOIN web_users u ON u.id = s.user_id
                WHERE s.token = $1 AND s.expires_at > $2;""",
             token, time.time())
@@ -2102,7 +2122,10 @@ def _public_user(user, token=None):
            "approved": bool(user.get("approved", True)),
            "discord_identity": user.get("discord_identity"),
            "avatar": user.get("avatar") or "🔥",
-           "about_me": user.get("about_me") or ""}
+           "about_me": user.get("about_me") or "",
+           "email": user.get("email"),
+           "has_google": bool(user.get("google_sub")),
+           "has_discord_login": bool(user.get("discord_oauth_id"))}
     if token:
         out["token"] = token
     return out
@@ -2858,12 +2881,18 @@ async def web_auth_register(request):
     if len(password) < 8 or len(password) > 200:
         return aiohttp_web.json_response({"error": "Pick a password with at least 8 characters."}, status=400, headers=_web_chat_cors_headers())
     display_name = _clean_display_name(data.get("display_name"), username)
+    email = _clean_email(data.get("email"))
+    if not email:
+        return aiohttp_web.json_response({"error": "Add your email — it's how you get your password back if you ever forget it."}, status=400, headers=_web_chat_cors_headers())
 
     async with DB_POOL.acquire() as conn:
+        clash = await conn.fetchrow("SELECT id FROM web_users WHERE LOWER(email) = $1;", email)
+        if clash:
+            return aiohttp_web.json_response({"error": "That email is already on an account — log in, or use Forgot password on the Account page."}, status=409, headers=_web_chat_cors_headers())
         try:
             row = await conn.fetchrow(
-                "INSERT INTO web_users (username, display_name, password_hash, approved) VALUES ($1, $2, $3, TRUE) RETURNING id, username, display_name, is_owner, approved, discord_identity, avatar, about_me, welcomed;",
-                username, display_name, _hash_password(password))
+                "INSERT INTO web_users (username, display_name, password_hash, approved, email) VALUES ($1, $2, $3, TRUE, $4) RETURNING id, username, display_name, is_owner, approved, discord_identity, avatar, about_me, welcomed, email, google_sub, discord_oauth_id;",
+                username, display_name, _hash_password(password), email)
         except Exception:
             return aiohttp_web.json_response({"error": "That username is already taken — pick another one."}, status=409, headers=_web_chat_cors_headers())
     token = await _create_web_session(row["id"])
@@ -2882,7 +2911,7 @@ async def web_auth_login(request):
     password = str(data.get("password") or "")
     async with DB_POOL.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, username, display_name, password_hash, is_owner, owner_verified, verified_identity, approved, discord_identity, avatar, about_me, welcomed FROM web_users WHERE username = $1;",
+            "SELECT id, username, display_name, password_hash, is_owner, owner_verified, verified_identity, approved, discord_identity, avatar, about_me, welcomed, email, google_sub, discord_oauth_id FROM web_users WHERE username = $1;",
             username)
     if row is None or not _check_password(password, row["password_hash"]):
         return aiohttp_web.json_response({"error": "That username and password do not match."}, status=401, headers=_web_chat_cors_headers())
@@ -2935,6 +2964,339 @@ async def web_auth_profile(request):
         await conn.execute("UPDATE web_users SET about_me = $2 WHERE id = $1;", user["id"], about)
         fresh = await conn.fetchrow("SELECT * FROM web_users WHERE id = $1;", user["id"])
     return aiohttp_web.json_response(_public_user(dict(fresh)), headers=_web_chat_cors_headers())
+
+
+
+# ---------------------------------------------------------------
+# Email + password reset + Google/Discord sign-in
+# (Fire Phoenix, 2026-12-02: email sign-ups so members can reset
+# their passwords, plus "Continue with Google / Discord" doors.
+# Existing accounts are untouched: email and the social doors are
+# add-ons that LINK to a house account, never replacements.)
+# Secrets live ONLY in Railway env vars:
+#   SITE_SMTP_USER / SITE_SMTP_PASS   (Gmail app password)
+#   GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET
+#   DISCORD_OAUTH_CLIENT_ID / DISCORD_OAUTH_CLIENT_SECRET
+# ---------------------------------------------------------------
+SITE_WEB_ORIGIN = "https://firephoenixproductions.neocities.org"
+WEB_PUBLIC_BASE = os.environ.get("WEB_PUBLIC_BASE", "https://marvin-vance-production.up.railway.app")
+
+
+def _clean_email(raw):
+    e = str(raw or "").strip().lower()[:120]
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", e):
+        return ""
+    return e
+
+
+def _send_reset_email_sync(to_email, raw_token):
+    import smtplib
+    from email.message import EmailMessage
+    user = os.environ.get("SITE_SMTP_USER", "")
+    pw = os.environ.get("SITE_SMTP_PASS", "")
+    if not user or not pw:
+        return False
+    link = f"{SITE_WEB_ORIGIN}/account?reset={raw_token}"
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = to_email
+    msg["Subject"] = "Reset your Fire Phoenix Productions password"
+    msg.set_content(
+        "Hi! Someone asked to reset the password on the Fire Phoenix Productions "
+        "account with this email.\n\n"
+        f"Tap this link within the next hour to set a new password:\n{link}\n\n"
+        "If that wasn't you, just ignore this email — your password stays the same.\n")
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
+        s.login(user, pw)
+        s.send_message(msg)
+    return True
+
+
+async def web_auth_set_email(request):
+    """A signed-in member adds or changes the email on their account."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return _web_error("Log in first.", 401)
+    email = _clean_email(data.get("email"))
+    if not email:
+        return _web_error("That email doesn't look right — check it and try again.", 400)
+    async with DB_POOL.acquire() as conn:
+        clash = await conn.fetchrow(
+            "SELECT id FROM web_users WHERE LOWER(email) = $1 AND id <> $2;", email, user["id"])
+        if clash:
+            return _web_error("That email is already on another account here.", 409)
+        await conn.execute("UPDATE web_users SET email = $2 WHERE id = $1;", user["id"], email)
+        fresh = await conn.fetchrow("SELECT * FROM web_users WHERE id = $1;", user["id"])
+    return aiohttp_web.json_response(_public_user(dict(fresh)), headers=_web_chat_cors_headers())
+
+
+async def web_auth_forgot(request):
+    """Ask for a reset link. The answer is the same whether or not the
+    email is on an account, so nobody can fish for members' emails."""
+    if _auth_rate_limited(request):
+        return _web_error("Too many tries — wait a few minutes.", 429)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    email = _clean_email(data.get("email"))
+    generic = {"ok": True, "message": "If that email is on an account, a reset link is on its way. It works for one hour."}
+    if email:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow("SELECT id FROM web_users WHERE LOWER(email) = $1;", email)
+            if row:
+                raw = secrets.token_urlsafe(32)
+                token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                await conn.execute("DELETE FROM web_password_resets WHERE user_id = $1;", row["id"])
+                await conn.execute(
+                    "INSERT INTO web_password_resets (token_hash, user_id, expires_at) VALUES ($1, $2, $3);",
+                    token_hash, row["id"], time.time() + 3600)
+
+                async def _send():
+                    try:
+                        await asyncio.to_thread(_send_reset_email_sync, email, raw)
+                    except Exception:
+                        pass
+                asyncio.create_task(_send())
+    return aiohttp_web.json_response(generic, headers=_web_chat_cors_headers())
+
+
+async def web_auth_reset(request):
+    """Set a new password from an emailed reset link. Kills every
+    existing session on the account, like the admin reset does."""
+    if _auth_rate_limited(request):
+        return _web_error("Too many tries — wait a few minutes.", 429)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    raw = str(data.get("token") or "").strip()
+    password = str(data.get("password") or "")
+    if len(password) < 8 or len(password) > 200:
+        return _web_error("Pick a password with at least 8 characters.", 400)
+    if not raw:
+        return _web_error("That reset link is missing its code — open the link from the email again.", 400)
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT user_id, expires_at, used FROM web_password_resets WHERE token_hash = $1;", token_hash)
+        if row is None or row["used"] or row["expires_at"] < time.time():
+            return _web_error("That reset link has expired or already been used — ask for a fresh one.", 400)
+        await conn.execute(
+            "UPDATE web_users SET password_hash = $2 WHERE id = $1;", row["user_id"], _hash_password(password))
+        await conn.execute(
+            "UPDATE web_password_resets SET used = TRUE WHERE token_hash = $1;", token_hash)
+        await conn.execute("DELETE FROM web_sessions WHERE user_id = $1;", row["user_id"])
+    return aiohttp_web.json_response(
+        {"ok": True, "message": "Password set — log in with your new password."},
+        headers=_web_chat_cors_headers())
+
+
+def _oauth_config(provider):
+    if provider == "google":
+        return (os.environ.get("GOOGLE_OAUTH_CLIENT_ID", ""),
+                os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", ""))
+    return (os.environ.get("DISCORD_OAUTH_CLIENT_ID", ""),
+            os.environ.get("DISCORD_OAUTH_CLIENT_SECRET", ""))
+
+
+def _oauth_auth_url(provider, state):
+    cid, _sec = _oauth_config(provider)
+    redirect_uri = f"{WEB_PUBLIC_BASE}/auth/{provider}/callback"
+    if provider == "google":
+        q = urllib.parse.urlencode({
+            "client_id": cid, "redirect_uri": redirect_uri, "response_type": "code",
+            "scope": "openid email profile", "state": state,
+            "access_type": "online", "prompt": "select_account"})
+        return f"https://accounts.google.com/o/oauth2/v2/auth?{q}"
+    q = urllib.parse.urlencode({
+        "client_id": cid, "redirect_uri": redirect_uri, "response_type": "code",
+        "scope": "identify email", "state": state})
+    return f"https://discord.com/oauth2/authorize?{q}"
+
+
+async def _oauth_make_state(provider, user_id=None):
+    state = secrets.token_urlsafe(24)
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_oauth_states (state, provider, user_id, expires_at) VALUES ($1, $2, $3, $4);",
+            state, provider, user_id, time.time() + 600)
+    return state
+
+
+async def _oauth_take_state(state, provider):
+    if not state:
+        return None
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT provider, user_id, expires_at FROM web_oauth_states WHERE state = $1;", state)
+        if row:
+            await conn.execute("DELETE FROM web_oauth_states WHERE state = $1;", state)
+    if row is None or row["provider"] != provider or row["expires_at"] < time.time():
+        return None
+    return row
+
+
+def _oauth_fail(message):
+    q = urllib.parse.urlencode({"oauth_error": message})
+    return aiohttp_web.HTTPFound(f"{SITE_WEB_ORIGIN}/account?{q}")
+
+
+async def web_oauth_start(request):
+    """GET /auth/{provider}/start — bounce the visitor to the provider."""
+    provider = request.match_info["provider"]
+    if provider not in ("google", "discord"):
+        return _web_error("Unknown sign-in door.", 404)
+    if not await _ensure_web_tables():
+        return _oauth_fail("The site is still warming up — try again in a minute.")
+    cid, _sec = _oauth_config(provider)
+    if not cid:
+        return _oauth_fail("That sign-in door isn't set up yet — use your username and password.")
+    state = await _oauth_make_state(provider)
+    return aiohttp_web.HTTPFound(_oauth_auth_url(provider, state))
+
+
+async def web_oauth_link_start(request):
+    """POST /auth/oauth/link-start {provider} — a signed-in member binds
+    a Google/Discord account to the house account they're holding, so
+    the door lands on THIS account even if the emails differ."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return _web_error("Log in first.", 401)
+    provider = str(data.get("provider") or "")
+    if provider not in ("google", "discord"):
+        return _web_error("Unknown sign-in door.", 400)
+    cid, _sec = _oauth_config(provider)
+    if not cid:
+        return _web_error("That sign-in door isn't set up yet.", 503)
+    state = await _oauth_make_state(provider, user_id=user["id"])
+    return aiohttp_web.json_response({"url": _oauth_auth_url(provider, state)},
+                                     headers=_web_chat_cors_headers())
+
+
+async def _oauth_exchange(provider, code):
+    """Trade the callback code for the provider's identity.
+    Returns (provider_id, email, email_verified, display_name, username_seed) or None."""
+    import aiohttp as _aiohttp
+    cid, secret = _oauth_config(provider)
+    redirect_uri = f"{WEB_PUBLIC_BASE}/auth/{provider}/callback"
+    timeout = _aiohttp.ClientTimeout(total=20)
+    async with _aiohttp.ClientSession(timeout=timeout) as s:
+        if provider == "google":
+            async with s.post("https://oauth2.googleapis.com/token", data={
+                    "code": code, "client_id": cid, "client_secret": secret,
+                    "redirect_uri": redirect_uri, "grant_type": "authorization_code"}) as r:
+                tok = await r.json()
+            access = tok.get("access_token")
+            if not access:
+                return None
+            async with s.get("https://openidconnect.googleapis.com/v1/userinfo",
+                             headers={"Authorization": f"Bearer {access}"}) as r:
+                info = await r.json()
+            return (str(info.get("sub") or ""), _clean_email(info.get("email")),
+                    bool(info.get("email_verified")), str(info.get("name") or ""),
+                    _clean_email(info.get("email")).split("@")[0])
+        async with s.post("https://discord.com/api/oauth2/token", data={
+                "code": code, "client_id": cid, "client_secret": secret,
+                "redirect_uri": redirect_uri, "grant_type": "authorization_code"}) as r:
+            tok = await r.json()
+        access = tok.get("access_token")
+        if not access:
+            return None
+        async with s.get("https://discord.com/api/users/@me",
+                         headers={"Authorization": f"Bearer {access}"}) as r:
+            info = await r.json()
+        return (str(info.get("id") or ""), _clean_email(info.get("email")),
+                bool(info.get("verified")), str(info.get("global_name") or info.get("username") or ""),
+                str(info.get("username") or ""))
+
+
+async def _oauth_unique_username(conn, seed):
+    base = _clean_username(seed) or "member"
+    if len(base) < 3:
+        base = (base + "fan")[:20]
+    cand, n = base, 1
+    while True:
+        row = await conn.fetchrow("SELECT id FROM web_users WHERE username = $1;", cand)
+        if row is None and cand not in RESERVED_USERNAMES and cand not in OWNER_USERNAMES:
+            return cand
+        n += 1
+        cand = (base[:18] + str(n))[:20]
+
+
+async def web_oauth_callback(request):
+    """GET /auth/{provider}/callback — find or make the house account,
+    bind the door to it, and hand the browser a fresh site session."""
+    provider = request.match_info["provider"]
+    if provider not in ("google", "discord"):
+        return _web_error("Unknown sign-in door.", 404)
+    if not await _ensure_web_tables():
+        return _oauth_fail("The site is still warming up — try again in a minute.")
+    if request.query.get("error"):
+        return _oauth_fail("That sign-in was cancelled — no harm done.")
+    state_row = await _oauth_take_state(request.query.get("state", ""), provider)
+    if state_row is None:
+        return _oauth_fail("That sign-in link went stale — start again from the Account page.")
+    code = request.query.get("code", "")
+    if not code:
+        return _oauth_fail("That sign-in didn't finish — try again.")
+    try:
+        ident = await _oauth_exchange(provider, code)
+    except Exception:
+        ident = None
+    if not ident or not ident[0]:
+        return _oauth_fail("We couldn't read that sign-in — try again in a moment.")
+    pid, email, email_verified, display, seed = ident
+    id_col = "google_sub" if provider == "google" else "discord_oauth_id"
+    door = "Google" if provider == "google" else "Discord"
+    async with DB_POOL.acquire() as conn:
+        link_user_id = state_row["user_id"]
+        if link_user_id:
+            # Connect mode: bind this door to the account the member holds.
+            clash = await conn.fetchrow(
+                f"SELECT id FROM web_users WHERE {id_col} = $1 AND id <> $2;", pid, link_user_id)
+            if clash:
+                return _oauth_fail(f"That {door} account is already connected to a different house account.")
+            await conn.execute(
+                f"UPDATE web_users SET {id_col} = $2 WHERE id = $1;", link_user_id, pid)
+            if email and email_verified:
+                await conn.execute(
+                    "UPDATE web_users SET email = $2 WHERE id = $1 AND (email IS NULL OR email = '');",
+                    link_user_id, email)
+            q = urllib.parse.urlencode({"linked": provider})
+            return aiohttp_web.HTTPFound(f"{SITE_WEB_ORIGIN}/account?{q}")
+        row = await conn.fetchrow(f"SELECT * FROM web_users WHERE {id_col} = $1;", pid)
+        if row is None and email and email_verified:
+            row = await conn.fetchrow("SELECT * FROM web_users WHERE LOWER(email) = $1;", email)
+            if row is not None:
+                await conn.execute(
+                    f"UPDATE web_users SET {id_col} = $2 WHERE id = $1;", row["id"], pid)
+        if row is None:
+            username = await _oauth_unique_username(conn, seed)
+            display_name = _clean_display_name(display, username)
+            row = await conn.fetchrow(
+                f"""INSERT INTO web_users (username, display_name, password_hash, approved, email, {id_col})
+                    VALUES ($1, $2, $3, TRUE, $4, $5)
+                    RETURNING *;""",
+                username, display_name, _hash_password(secrets.token_urlsafe(24)),
+                email if (email and email_verified) else None, pid)
+        user = dict(row)
+    if user["is_owner"] and not user["owner_verified"]:
+        return _oauth_fail("That door can't open the owner account.")
+    token = await _create_web_session(user["id"])
+    return aiohttp_web.HTTPFound(f"{SITE_WEB_ORIGIN}/account#t={token}")
 
 # Reactions: a small fixed set, one tap on / one tap off, stored per
 # member so the counts are real.
@@ -5050,6 +5412,16 @@ def build_web_chat_app():
     app.router.add_get("/auth/me", web_auth_me)
     app.router.add_post("/auth/profile", web_auth_profile)
     app.router.add_options("/auth/profile", web_chat_options)
+    app.router.add_post("/auth/email", web_auth_set_email)
+    app.router.add_options("/auth/email", web_chat_options)
+    app.router.add_post("/auth/forgot", web_auth_forgot)
+    app.router.add_options("/auth/forgot", web_chat_options)
+    app.router.add_post("/auth/reset", web_auth_reset)
+    app.router.add_options("/auth/reset", web_chat_options)
+    app.router.add_post("/auth/oauth/link-start", web_oauth_link_start)
+    app.router.add_options("/auth/oauth/link-start", web_chat_options)
+    app.router.add_get("/auth/{provider}/start", web_oauth_start)
+    app.router.add_get("/auth/{provider}/callback", web_oauth_callback)
     app.router.add_post("/reactions", web_reactions_toggle)
     app.router.add_options("/reactions", web_chat_options)
     app.router.add_get("/me/activity", web_me_activity)
