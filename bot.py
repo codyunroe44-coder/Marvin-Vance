@@ -2989,13 +2989,20 @@ def _clean_email(raw):
     return e
 
 
+_MAIL_BG_TASKS = set()
+
+
 def _send_reset_email_sync(to_email, raw_token):
+    """Send the reset email via the site Gmail. Returns a short status
+    string ("ok:<route>" or "env-missing"); raises with a per-route
+    trace if every route fails, so failures are diagnosable."""
     import smtplib
+    import socket
     from email.message import EmailMessage
     user = os.environ.get("SITE_SMTP_USER", "")
     pw = os.environ.get("SITE_SMTP_PASS", "")
     if not user or not pw:
-        return False
+        return "env-missing"
     link = f"{SITE_WEB_ORIGIN}/account?reset={raw_token}"
     msg = EmailMessage()
     msg["From"] = user
@@ -3006,10 +3013,44 @@ def _send_reset_email_sync(to_email, raw_token):
         "account with this email.\n\n"
         f"Tap this link within the next hour to set a new password:\n{link}\n\n"
         "If that wasn't you, just ignore this email — your password stays the same.\n")
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
-        s.login(user, pw)
-        s.send_message(msg)
-    return True
+    trace = []
+
+    def _try(route, fn):
+        try:
+            fn()
+            return route
+        except Exception as e:
+            trace.append(f"{route}: {type(e).__name__}: {e}")
+            return None
+
+    def _route_465():
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as s:
+            s.login(user, pw)
+            s.send_message(msg)
+
+    def _route_465_ipv4():
+        orig = socket.getaddrinfo
+
+        def ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+            return orig(host, port, socket.AF_INET, type, proto, flags)
+
+        socket.getaddrinfo = ipv4_only
+        try:
+            _route_465()
+        finally:
+            socket.getaddrinfo = orig
+
+    def _route_587():
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as s:
+            s.starttls()
+            s.login(user, pw)
+            s.send_message(msg)
+
+    for route, fn in (("465", _route_465), ("465-ipv4", _route_465_ipv4), ("587", _route_587)):
+        hit = _try(route, fn)
+        if hit:
+            return f"ok:{hit}"
+    raise RuntimeError(" | ".join(trace)[:280])
 
 
 async def web_auth_set_email(request):
@@ -3060,8 +3101,7 @@ async def web_auth_forgot(request):
 
                 async def _send():
                     try:
-                        sent = await asyncio.to_thread(_send_reset_email_sync, email, raw)
-                        result = "ok" if sent else "env-missing"
+                        result = await asyncio.to_thread(_send_reset_email_sync, email, raw)
                     except Exception as e:
                         result = f"error: {type(e).__name__}: {e}"[:300]
                     print(f"[mail] reset email to {email}: {result}")
@@ -3076,7 +3116,9 @@ async def web_auth_forgot(request):
                                 "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;", result)
                     except Exception:
                         pass
-                asyncio.create_task(_send())
+                _task = asyncio.create_task(_send())
+                _MAIL_BG_TASKS.add(_task)
+                _task.add_done_callback(_MAIL_BG_TASKS.discard)
     return aiohttp_web.json_response(generic, headers=_web_chat_cors_headers())
 
 
