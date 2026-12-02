@@ -2689,13 +2689,16 @@ async def web_listening_scene_get(request):
     async with DB_POOL.acquire() as conn:
         scene = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'listening_scene';")
         at = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'listening_scene_at';")
+        bat = await conn.fetchval("SELECT value FROM web_meta WHERE key = 'listening_scene_brother_at';")
     if scene not in LISTENING_SCENES:
         scene = None
-    try:
-        at_ts = int(at)
-    except (TypeError, ValueError):
-        at_ts = None
-    return aiohttp_web.json_response({"scene": scene, "set_at": at_ts}, headers=_web_chat_cors_headers())
+    def _ts(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+    return aiohttp_web.json_response({"scene": scene, "set_at": _ts(at), "brother_at": _ts(bat)},
+                                     headers=_web_chat_cors_headers())
 
 
 async def web_listening_scene_post(request):
@@ -4882,6 +4885,9 @@ async def _listening_life_loop():
                                         await conn.execute(
                                             "INSERT INTO web_meta (key, value) VALUES ('listening_scene', $1) "
                                             "ON CONFLICT (key) DO UPDATE SET value = $1;", want)
+                                        await conn.execute(
+                                            "INSERT INTO web_meta (key, value) VALUES ('listening_scene_brother_at', $1) "
+                                            "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
                     # --- now and then, one of them just says something ---
                     if not posted and now_ts - last_line > 480 and _random.random() < 0.35:
                         who = _random.choice(["marvin", "luca"])
