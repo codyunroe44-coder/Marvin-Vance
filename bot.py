@@ -1822,6 +1822,8 @@ async def web_chat_reply(request):
         requests_block = ""
         if room == "listening":
             requests_block = await _listening_context_block()
+        if room == "listening":
+            requests_block += await _character_context_line(user["id"])
         prompt = f"{history_block}{room_block}{requests_block}[Message from {role_label}]: {message_text}"
         try:
             response = await asyncio.to_thread(session["chat"].send_message, prompt)
@@ -1935,6 +1937,14 @@ CREATE TABLE IF NOT EXISTS web_presence (
 );
 ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_x DOUBLE PRECISION;
 ALTER TABLE web_presence ADD COLUMN IF NOT EXISTS pos_y DOUBLE PRECISION;
+CREATE TABLE IF NOT EXISTS web_characters (
+    user_id INT PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,
+    description TEXT NOT NULL DEFAULT '',
+    standing BYTEA,
+    seated BYTEA,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE web_characters ADD COLUMN IF NOT EXISTS name TEXT;
 CREATE TABLE IF NOT EXISTS web_song_requests (
     id SERIAL PRIMARY KEY,
     user_id INT REFERENCES web_users(id) ON DELETE SET NULL,
@@ -2509,6 +2519,8 @@ async def _luca_generate(user, message_text, room):
         requests_block = ""
         if room == "listening":
             requests_block = await _listening_context_block()
+        if room == "listening":
+            requests_block += await _character_context_line(user["id"])
         prompt = f"{history_block}{room_block}{requests_block}[Message from {_luca_role_label(user)}]: {message_text}"
         try:
             response = await asyncio.to_thread(session["chat"].send_message, prompt)
@@ -2723,8 +2735,10 @@ async def web_listening_visitors(request):
     if await _ensure_web_tables():
         async with DB_POOL.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT u.username, u.display_name, u.avatar, u.verified_identity, u.is_owner, u.is_admin, "
-                "p.pos_x, p.pos_y "
+                "SELECT u.id, u.username, u.display_name, u.avatar, u.verified_identity, u.is_owner, u.is_admin, "
+                "p.pos_x, p.pos_y, "
+                "EXISTS (SELECT 1 FROM web_characters c WHERE c.user_id = u.id AND c.standing IS NOT NULL) AS has_character, "
+                "(SELECT c.name FROM web_characters c WHERE c.user_id = u.id) AS character_name "
                 "FROM web_presence p JOIN web_users u ON u.id = p.user_id "
                 "WHERE p.room = 'listening' AND p.last_seen > now() - interval '150 seconds' "
                 "ORDER BY u.display_name LIMIT 60;")
@@ -4518,6 +4532,190 @@ async def _brother_spot_set(conn, persona, spot):
         f"brother_{persona}_spot", spot)
 
 
+def _key_out_character(img_bytes, key=(255, 0, 255), tol=45, ramp=60):
+    """Cut one character pose out of a chroma sheet half with PIL only:
+    difference-from-key -> alpha ramp -> autocrop -> PNG bytes."""
+    import io as _io
+    from PIL import Image, ImageChops
+    im = Image.open(_io.BytesIO(img_bytes)).convert("RGB")
+    bg = Image.new("RGB", im.size, key)
+    diff = ImageChops.difference(im, bg).convert("L")
+    alpha = diff.point(lambda v: 0 if v <= tol else (255 if v >= tol + ramp else int((v - tol) * 255 / ramp)))
+    out = im.convert("RGBA")
+    out.putalpha(alpha)
+    bbox = alpha.getbbox()
+    if bbox:
+        out = out.crop(bbox)
+    buf = _io.BytesIO()
+    out.save(buf, "PNG")
+    return buf.getvalue()
+
+
+async def web_listening_character_post(request):
+    """A member designs their own Listening Place character: they
+    describe it, Gemini paints a two-pose sheet on magenta, and the
+    server cuts the character out (standing + seated) and keeps it
+    on their account. One design per member, redesigns cooled down."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = await _user_for_token(request, data)
+    if user is None:
+        return aiohttp_web.json_response({"error": "Log in first.", "need_account": True},
+                                         status=401, headers=_web_chat_cors_headers())
+    if not user["approved"]:
+        return aiohttp_web.json_response({"error": "This account can't design a character."},
+                                         status=403, headers=_web_chat_cors_headers())
+    description = str(data.get("description") or "").strip()
+    char_name = str(data.get("name") or "").strip()[:24]
+    photo_bytes = None
+    photo_mime = "image/jpeg"
+    photo_raw = data.get("photo")
+    if photo_raw:
+        import base64 as _b64
+        try:
+            pstr = str(photo_raw)
+            if "," in pstr and pstr.split(",", 1)[0].startswith("data:"):
+                head, pstr = pstr.split(",", 1)
+                if "png" in head:
+                    photo_mime = "image/png"
+                elif "webp" in head:
+                    photo_mime = "image/webp"
+            if len(pstr) > 9_000_000:
+                raise ValueError("too large")
+            photo_bytes = _b64.b64decode(pstr, validate=True)
+            if len(photo_bytes) < 2000:
+                raise ValueError("too small")
+        except Exception:
+            return aiohttp_web.json_response(
+                {"error": "That photo didn't come through — try a different one."},
+                status=400, headers=_web_chat_cors_headers())
+    if photo_bytes is None and (len(description) < 10 or len(description) > 240):
+        return aiohttp_web.json_response(
+            {"error": "Describe your character in a sentence or two (10-240 characters), or upload a photo."},
+            status=400, headers=_web_chat_cors_headers())
+    if not await _ensure_web_tables():
+        return aiohttp_web.json_response({"error": "Still warming up."}, status=503, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        age = await conn.fetchval(
+            "SELECT EXTRACT(EPOCH FROM (now() - updated_at)) FROM web_characters WHERE user_id = $1;",
+            user["id"])
+    if age is not None and age < 300:
+        return aiohttp_web.json_response(
+            {"error": "Your character studio needs a few minutes to rest — try again shortly."},
+            status=429, headers=_web_chat_cors_headers())
+    sheet_spec = (
+        "Full-body 3D video game character pose sheet on a solid pure magenta background "
+        "(#FF00FF), flat and even, no shadows on the background, no floor. The SAME single "
+        "character appears TWICE with clear space between them: LEFT half — standing upright "
+        "facing the viewer, friendly relaxed pose, full body head to feet; RIGHT half — sitting "
+        "on an invisible seat at knee height facing the viewer, legs bent naturally, full body "
+        "visible. Stylized-realistic 3D game character, cozy life-sim game look, soft even "
+        "lighting, family-friendly. No text, no other people, no objects, no animals. ")
+    if photo_bytes is not None:
+        contents = [sheet_spec + (
+            "The character is the person in the attached photo: keep their face, hair and "
+            "general look recognizable as that same person, turned into this game character. "
+            "Keep the outfit they are wearing in the photo, cleaned up for a game character."),
+            types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime)]
+        if not description:
+            description = "(from a photo)"
+    else:
+        contents = sheet_spec + f"The character: {description}"
+    try:
+        response = await asyncio.to_thread(
+            ai_client.models.generate_content,
+            model="gemini-2.5-flash-image",
+            contents=contents)
+    except Exception as e:
+        print(f"Character generation error: {e}")
+        return aiohttp_web.json_response(
+            {"error": "The character studio glitched — try once more."},
+            status=502, headers=_web_chat_cors_headers())
+    image_bytes = None
+    if response and response.candidates:
+        for part in response.candidates[0].content.parts:
+            if getattr(part, "inline_data", None) and part.inline_data and part.inline_data.data:
+                image_bytes = part.inline_data.data
+                break
+    if not image_bytes:
+        return aiohttp_web.json_response(
+            {"error": "The canvas couldn't make that one — try describing your character a little differently."},
+            status=422, headers=_web_chat_cors_headers())
+    try:
+        import io as _io
+        from PIL import Image as _PILImage
+        sheet = _PILImage.open(_io.BytesIO(image_bytes)).convert("RGB")
+        half = sheet.width // 2
+        standing_png = seated_png = None
+        for i, box in enumerate(((0, 0, half, sheet.height), (half, 0, sheet.width, sheet.height))):
+            buf = _io.BytesIO()
+            sheet.crop(box).save(buf, "PNG")
+            cut = await asyncio.to_thread(_key_out_character, buf.getvalue())
+            if i == 0:
+                standing_png = cut
+            else:
+                seated_png = cut
+    except Exception as e:
+        print(f"Character cutout error: {e}")
+        return aiohttp_web.json_response(
+            {"error": "Your character painted fine but the cutting scissors glitched — try once more."},
+            status=502, headers=_web_chat_cors_headers())
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_characters (user_id, description, standing, seated, updated_at, name) "
+            "VALUES ($1, $2, $3, $4, now(), $5) "
+            "ON CONFLICT (user_id) DO UPDATE SET description = $2, standing = $3, seated = $4, updated_at = now(), name = $5;",
+            user["id"], description, standing_png, seated_png, char_name or None)
+    return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
+
+
+async def _character_context_line(user_id):
+    """Tells a brother who is standing in front of him: the member is
+    in the room AS their designed character, so interactions are
+    character-to-character, not just name-to-text."""
+    try:
+        if not await _ensure_web_tables():
+            return ""
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT name, description FROM web_characters WHERE user_id = $1 AND standing IS NOT NULL;",
+                user_id)
+        if not row:
+            return ""
+        who = row["name"] or "their own designed character"
+        desc = row["description"]
+        if desc and desc != "(from a photo)":
+            return (f"[The person talking with you is here in the room as their own character, "
+                    f"{who}: {desc}. You can see them standing here — it's natural to notice "
+                    f"their character's look now and then, like you would with anyone in the room.]\n\n")
+        return (f"[The person talking with you is here in the room as their own character, "
+                f"{who}, standing right here with you.]\n\n")
+    except Exception as e:
+        print(f"Character context error: {e}")
+        return ""
+
+
+async def web_listening_character_img(request):
+    """Serve a member's designed character (public — the room shows
+    everyone's characters). ?u=<user id>&pose=standing|seated"""
+    if not await _ensure_web_tables():
+        return aiohttp_web.Response(status=503)
+    try:
+        uid = int(request.query.get("u", "0"))
+    except ValueError:
+        return aiohttp_web.Response(status=400)
+    pose = "seated" if request.query.get("pose") == "seated" else "standing"
+    async with DB_POOL.acquire() as conn:
+        blob = await conn.fetchval(
+            f"SELECT {pose} FROM web_characters WHERE user_id = $1;", uid)
+    if not blob:
+        return aiohttp_web.Response(status=404)
+    return aiohttp_web.Response(body=bytes(blob), content_type="image/png",
+                                headers={"Cache-Control": "public, max-age=120"})
+
+
 async def web_listening_brothers(request):
     """Where the brothers are in the room right now — their own bots
     decide; the page just walks their characters there."""
@@ -4782,6 +4980,9 @@ def build_web_chat_app():
     app.router.add_post("/listening/scene", web_listening_scene_post)
     app.router.add_get("/listening/brothers", web_listening_brothers)
     app.router.add_options("/listening/brothers", web_chat_options)
+    app.router.add_post("/listening/character", web_listening_character_post)
+    app.router.add_options("/listening/character", web_chat_options)
+    app.router.add_get("/listening/character-img", web_listening_character_img)
     app.router.add_options("/listening/scene", web_chat_options)
     app.router.add_options("/listening/requests", web_chat_options)
     app.router.add_post("/auth/register", web_auth_register)
