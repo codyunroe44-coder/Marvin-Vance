@@ -2992,16 +2992,22 @@ def _clean_email(raw):
 _MAIL_BG_TASKS = set()
 
 
-def _send_reset_email_sync(to_email, raw_token):
-    """Send the reset email via the site Gmail. Returns a short status
-    string ("ok:<route>" or "env-missing"); raises with a per-route
-    trace if every route fails, so failures are diagnosable."""
+def _send_reset_email_sync(to_email, raw_token, gmail_refresh_token=""):
+    """Send the reset email via the site Gmail. Tries the Gmail API
+    over HTTPS first (the host's SMTP ports are unreachable), then the
+    SMTP routes. Returns a short status string ("ok:<route>" or
+    "env-missing"); raises with a per-route trace if every route
+    fails, so failures are diagnosable."""
     import smtplib
     import socket
     from email.message import EmailMessage
-    user = os.environ.get("SITE_SMTP_USER", "")
+    user = os.environ.get("SITE_SMTP_USER", "") or "firephoenixproductions2067@gmail.com"
     pw = os.environ.get("SITE_SMTP_PASS", "")
-    if not user or not pw:
+    client_id, client_secret = _oauth_config("google")
+    if not gmail_refresh_token:
+        gmail_refresh_token = os.environ.get("GMAIL_REFRESH_TOKEN", "")
+    gmail_ready = bool(gmail_refresh_token and client_id and client_secret)
+    if not pw and not gmail_ready:
         return "env-missing"
     link = f"{SITE_WEB_ORIGIN}/account?reset={raw_token}"
     msg = EmailMessage()
@@ -3046,7 +3052,33 @@ def _send_reset_email_sync(to_email, raw_token):
             s.login(user, pw)
             s.send_message(msg)
 
-    for route, fn in (("465", _route_465), ("465-ipv4", _route_465_ipv4), ("587", _route_587)):
+    def _route_gmail_api():
+        import base64
+        import json
+        import urllib.request
+        data = urllib.parse.urlencode({
+            "client_id": client_id, "client_secret": client_secret,
+            "refresh_token": gmail_refresh_token,
+            "grant_type": "refresh_token"}).encode()
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            access = json.load(resp)["access_token"]
+        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        body = json.dumps({"raw": raw_b64}).encode()
+        req2 = urllib.request.Request(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            data=body, method="POST",
+            headers={"Authorization": f"Bearer {access}",
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req2, timeout=20) as resp:
+            resp.read()
+
+    routes = []
+    if gmail_ready:
+        routes.append(("gmail-api", _route_gmail_api))
+    if pw:
+        routes += [("465", _route_465), ("465-ipv4", _route_465_ipv4), ("587", _route_587)]
+    for route, fn in routes:
         hit = _try(route, fn)
         if hit:
             return f"ok:{hit}"
@@ -3100,8 +3132,17 @@ async def web_auth_forgot(request):
                     token_hash, row["id"], time.time() + 3600)
 
                 async def _send():
+                    gmail_rt = ""
                     try:
-                        result = await asyncio.to_thread(_send_reset_email_sync, email, raw)
+                        async with DB_POOL.acquire() as conn3:
+                            r3 = await conn3.fetchrow(
+                                "SELECT value FROM web_meta WHERE key = 'gmail_refresh_token';")
+                            if r3 and r3["value"]:
+                                gmail_rt = r3["value"]
+                    except Exception:
+                        pass
+                    try:
+                        result = await asyncio.to_thread(_send_reset_email_sync, email, raw, gmail_rt)
                     except Exception as e:
                         result = f"error: {type(e).__name__}: {e}"[:300]
                     print(f"[mail] reset email to {email}: {result}")
@@ -3135,14 +3176,85 @@ async def web_admin_mail_status(request):
         return _web_error("The site is still warming up — try again in a minute.", 503)
     async with DB_POOL.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT key, value FROM web_meta WHERE key IN ('mail_last_attempt', 'mail_last_result');")
+            "SELECT key, value FROM web_meta WHERE key IN ('mail_last_attempt', 'mail_last_result', 'gmail_refresh_token');")
     data = {r["key"]: r["value"] for r in rows}
     return aiohttp_web.json_response({
         "smtp_user_set": bool(os.environ.get("SITE_SMTP_USER")),
         "smtp_pass_set": bool(os.environ.get("SITE_SMTP_PASS")),
+        "gmail_api_connected": bool(data.get("gmail_refresh_token")) or bool(os.environ.get("GMAIL_REFRESH_TOKEN")),
         "last_attempt": data.get("mail_last_attempt"),
         "last_result": data.get("mail_last_result"),
     }, headers=_web_chat_cors_headers())
+
+
+def _mail_setup_page(title, body):
+    html = (f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<title>{title} — Fire Phoenix Productions</title></head>"
+            f"<body style='font-family: sans-serif; background: #0b0b10; color: #f5f0e8; text-align: center; padding: 3rem 1rem;'>"
+            f"<h1>{title}</h1><p>{body}</p>"
+            f"<p><a style='color: #ffb347;' href='{SITE_WEB_ORIGIN}/account'>Back to the site</a></p>"
+            f"</body></html>")
+    return aiohttp_web.Response(text=html, content_type="text/html")
+
+
+async def web_mail_setup_start(request):
+    """GET /mail-setup/start — one-time connection of the site Gmail for
+    sending through the Gmail API (the host's SMTP ports are
+    unreachable). Bounces to Google's consent for the gmail.send scope;
+    the callback stores the long-term refresh token. The consent must
+    be approved while signed in as the site Gmail account."""
+    if not await _ensure_web_tables():
+        return _web_error("The site is still warming up — try again in a minute.", 503)
+    cid, _sec = _oauth_config("google")
+    if not cid:
+        return _web_error("Google is not configured.", 503)
+    state = await _oauth_make_state("gmail_send")
+    q = urllib.parse.urlencode({
+        "client_id": cid,
+        "redirect_uri": f"{WEB_PUBLIC_BASE}/mail-setup/callback",
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/gmail.send",
+        "access_type": "offline", "prompt": "consent", "state": state,
+        "login_hint": "firephoenixproductions2067@gmail.com"})
+    return aiohttp_web.HTTPFound(f"https://accounts.google.com/o/oauth2/v2/auth?{q}")
+
+
+async def web_mail_setup_callback(request):
+    """GET /mail-setup/callback — trade the consent code for a refresh
+    token and store it in web_meta. The token is never displayed."""
+    import aiohttp as _aiohttp
+    code = request.query.get("code") or ""
+    state = request.query.get("state") or ""
+    row = await _oauth_take_state(state, "gmail_send")
+    if not code or row is None:
+        return _mail_setup_page(
+            "That link didn't work",
+            "The connection link was missing its code or had expired. Start again from the setup link.")
+    cid, secret = _oauth_config("google")
+    timeout = _aiohttp.ClientTimeout(total=20)
+    try:
+        async with _aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.post("https://oauth2.googleapis.com/token", data={
+                    "code": code, "client_id": cid, "client_secret": secret,
+                    "redirect_uri": f"{WEB_PUBLIC_BASE}/mail-setup/callback",
+                    "grant_type": "authorization_code"}) as r:
+                tok = await r.json()
+    except Exception:
+        return _mail_setup_page(
+            "Something went wrong",
+            "Google couldn't be reached to finish the connection. Try again in a minute.")
+    refresh = tok.get("refresh_token")
+    if not refresh:
+        return _mail_setup_page(
+            "Almost — one more try",
+            "Google didn't hand over the long-term sending key. Run the setup link once more and approve the consent — the key only comes with a fresh approval.")
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO web_meta (key, value) VALUES ('gmail_refresh_token', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;", refresh)
+    return _mail_setup_page(
+        "✅ Site Gmail connected",
+        "The website can now send its email through firephoenixproductions2067@gmail.com. You can close this tab.")
 
 
 async def web_auth_reset(request):
@@ -5549,6 +5661,8 @@ def build_web_chat_app():
     app.router.add_options("/auth/admin/post-action", web_chat_options)
     app.router.add_get("/auth/admin/members", web_admin_members)
     app.router.add_get("/auth/admin/mail-status", web_admin_mail_status)
+    app.router.add_get("/mail-setup/start", web_mail_setup_start)
+    app.router.add_get("/mail-setup/callback", web_mail_setup_callback)
     app.router.add_options("/auth/admin/members", web_chat_options)
     app.router.add_get("/auth/admin/contacts", web_admin_contacts)
     app.router.add_options("/auth/admin/contacts", web_chat_options)
