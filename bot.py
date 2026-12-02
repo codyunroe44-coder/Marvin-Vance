@@ -2731,6 +2731,42 @@ async def web_listening_scene_post(request):
     return aiohttp_web.json_response({"ok": True, "scene": scene}, headers=_web_chat_cors_headers())
 
 
+async def web_listening_yt(request):
+    """Find a full song on YouTube for the Listening Place speakers.
+    Uses the site's own YouTube Data API key (Railway env YOUTUBE_API_KEY)
+    so the room can play whole songs, never 30-second previews.
+    Returns the top matches for the page's queue."""
+    q = (request.query.get("q") or "").strip()
+    if not q:
+        return aiohttp_web.json_response({"error": "Tell me a song to find."},
+                                         status=400, headers=_web_chat_cors_headers())
+    key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if not key:
+        return aiohttp_web.json_response({"error": "The speakers aren't wired up yet."},
+                                         status=503, headers=_web_chat_cors_headers())
+    params = {"part": "snippet", "type": "video", "videoCategoryId": "10",
+              "maxResults": "5", "q": q, "key": key}
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get("https://www.googleapis.com/youtube/v3/search",
+                             params=params,
+                             timeout=aiohttp.ClientTimeout(total=10)) as r:
+                data = await r.json()
+    except Exception as e:
+        print(f"YouTube search error: {e}")
+        return aiohttp_web.json_response({"error": "YouTube didn't answer just now."},
+                                         status=502, headers=_web_chat_cors_headers())
+    out = []
+    for item in data.get("items", []):
+        vid = (item.get("id") or {}).get("videoId")
+        sn = item.get("snippet") or {}
+        if vid:
+            out.append({"id": vid,
+                        "title": html_unescape(sn.get("title") or ""),
+                        "channel": sn.get("channelTitle") or ""})
+    return aiohttp_web.json_response({"results": out}, headers=_web_chat_cors_headers())
+
+
 async def web_listening_visitors(request):
     """Who is in the studio right now (checked in within the last few
     minutes) — public, so the room feels alive before you even log in."""
@@ -4998,6 +5034,8 @@ def build_web_chat_app():
     app.router.add_post("/listening/scene", web_listening_scene_post)
     app.router.add_get("/listening/brothers", web_listening_brothers)
     app.router.add_options("/listening/brothers", web_chat_options)
+    app.router.add_get("/listening/yt", web_listening_yt)
+    app.router.add_options("/listening/yt", web_chat_options)
     app.router.add_post("/listening/character", web_listening_character_post)
     app.router.add_options("/listening/character", web_chat_options)
     app.router.add_get("/listening/character-img", web_listening_character_img)
