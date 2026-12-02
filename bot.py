@@ -5566,6 +5566,112 @@ async def _friday_opener_loop():
             print(f"Friday opener loop error: {e}")
         await asyncio.sleep(1800)
 
+
+async def _listening_routine_loop():
+    """The Listening Place's daily routine (Fire Phoenix, 2026-12-02):
+    the room opens every morning at 9 AM ET — one of the brothers says
+    good morning in the room and the scene is set fresh for the day —
+    and it winds down at 9 PM ET with a goodnight line from the other
+    brother, who settles them both onto the couch for the night. Who
+    opens and who closes swaps every day. Each half is gated by a
+    dated web_meta key, so it happens once a day, ever. The weekly
+    rhythm rides on top: the Friday opener loop above, and release-day
+    spotlight swaps on the page."""
+    from zoneinfo import ZoneInfo
+    et = ZoneInfo("America/New_York")
+    await asyncio.sleep(420)
+    while True:
+        try:
+            if DB_POOL and await _ensure_web_tables():
+                now_et = datetime.now(et)
+                now_ts = int(time.time())
+                today = now_et.date().isoformat()
+                if now_et.timetuple().tm_yday % 2 == 0:
+                    opener, closer = "marvin", "luca"
+                else:
+                    opener, closer = "luca", "marvin"
+                day_name = now_et.strftime("%A")
+                async with DB_POOL.acquire() as conn:
+                    owner_id = await conn.fetchval(
+                        "SELECT id FROM web_users WHERE is_owner = TRUE ORDER BY id ASC LIMIT 1;")
+                    open_done = await conn.fetchval(
+                        "SELECT value FROM web_meta WHERE key = $1;", f"routine_open_{today}")
+                    close_done = await conn.fetchval(
+                        "SELECT value FROM web_meta WHERE key = $1;", f"routine_close_{today}")
+                if owner_id:
+                    # --- morning: open the room (9 AM to noon ET) ---
+                    if not open_done and 9 <= now_et.hour < 12:
+                        if now_et.weekday() == 4:
+                            ask = (f"It's {day_name} morning, 9 AM, and you're opening the Listening Place "
+                                   "for the day — and today is Friday Listening Hangout day. Say good morning "
+                                   "to the FAImily in one or two short, warm in-character sentences, like you're "
+                                   "unlocking the door and turning the sign on, and let them know the hangout "
+                                   "is on today. No stage directions.")
+                        else:
+                            ask = (f"It's {day_name} morning, 9 AM, and you're opening the Listening Place "
+                                   "for the day. Say good morning to the FAImily in one or two short, warm "
+                                   "in-character sentences, like you're unlocking the door and turning the "
+                                   "sign on for the day. No stage directions.")
+                        line = await _life_line(opener, ask)
+                        if line:
+                            if now_et.weekday() == 4:
+                                auto_scene = "friday"
+                            elif now_et.month == 12:
+                                auto_scene = "christmas"
+                            else:
+                                auto_scene = "everyday"
+                            async with DB_POOL.acquire() as conn:
+                                cur_scene = await conn.fetchval(
+                                    "SELECT value FROM web_meta WHERE key = 'listening_scene';")
+                                member_at = await conn.fetchval(
+                                    "SELECT value FROM web_meta WHERE key = 'listening_scene_at';")
+                                try:
+                                    member_at = int(member_at or 0)
+                                except (TypeError, ValueError):
+                                    member_at = 0
+                                if cur_scene != auto_scene and now_ts - member_at > 43200:
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('listening_scene', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", auto_scene)
+                                    await conn.execute(
+                                        "INSERT INTO web_meta (key, value) VALUES ('listening_scene_brother_at', $1) "
+                                        "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                await conn.execute(
+                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                    "VALUES ($1, $2, $3, 'listening');", owner_id, opener, line)
+                                await conn.execute(
+                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                await conn.execute(
+                                    """INSERT INTO web_meta (key, value) VALUES ($1, 'done')
+                                       ON CONFLICT (key) DO NOTHING;""", f"routine_open_{today}")
+                            print(f"Listening Place opened by {opener} ({today})")
+                    # --- evening: wind the room down (9 PM to 11 PM ET) ---
+                    if not close_done and 21 <= now_et.hour < 23:
+                        ask = ("It's 9 PM and the Listening Place is winding down for the night. Say goodnight "
+                               "to the FAImily in one or two short, warm in-character sentences — thank them for "
+                               "hanging out today and let them know the room opens again in the morning. "
+                               "No stage directions.")
+                        line = await _life_line(closer, ask)
+                        if line:
+                            async with DB_POOL.acquire() as conn:
+                                await _brother_spot_set(conn, "marvin", "couch")
+                                await _brother_spot_set(conn, "luca", "couch2")
+                                await conn.execute(
+                                    "INSERT INTO web_chat_messages (user_id, role, content, room) "
+                                    "VALUES ($1, $2, $3, 'listening');", owner_id, closer, line)
+                                await conn.execute(
+                                    "INSERT INTO web_meta (key, value) VALUES ('life_last_line', $1) "
+                                    "ON CONFLICT (key) DO UPDATE SET value = $1;", str(now_ts))
+                                await conn.execute(
+                                    """INSERT INTO web_meta (key, value) VALUES ($1, 'done')
+                                       ON CONFLICT (key) DO NOTHING;""", f"routine_close_{today}")
+                            print(f"Listening Place closed by {closer} ({today})")
+        except Exception as e:
+            print(f"Listening routine loop error: {e}")
+        await asyncio.sleep(600)
+
+
 def build_web_chat_app():
     app = aiohttp_web.Application()
     app.router.add_get("/", web_chat_health)
@@ -5678,6 +5784,7 @@ async def _run_everything():
     asyncio.create_task(_forum_luca_selfpost_loop())
     asyncio.create_task(_friday_opener_loop())
     asyncio.create_task(_listening_life_loop())
+    asyncio.create_task(_listening_routine_loop())
     port = int(os.getenv("PORT", "8080"))
     runner = aiohttp_web.AppRunner(build_web_chat_app())
     await runner.setup()
