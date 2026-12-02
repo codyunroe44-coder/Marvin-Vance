@@ -4548,8 +4548,14 @@ def _key_out_character(img_bytes):
     samples = [px[6, 6], px[w - 7, 6], px[6, h - 7], px[w - 7, h - 7]]
     key = tuple(sum(s[i] for s in samples) // 4 for i in range(3))
     bg = Image.new("RGB", im.size, key)
-    diff = ImageChops.difference(im, bg).convert("L")
-    alpha = diff.point(lambda v: 0 if v <= 30 else (255 if v >= 110 else int((v - 30) * 255 / 80)))
+    diff = ImageChops.difference(im, bg)
+    r, g, b = diff.split()
+    # Judge difference by the STRONGEST channel, not brightness: against
+    # a magenta key, mid-tone clothes differ hugely in at least one
+    # channel even when the brightness difference is small. (Brightness
+    # keying left characters half-transparent — ghosts.)
+    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    alpha = mx.point(lambda v: 0 if v <= 25 else (255 if v >= 70 else int((v - 25) * 255 / 45)))
     out = im.convert("RGBA")
     out.putalpha(alpha)
     bbox = alpha.getbbox()
