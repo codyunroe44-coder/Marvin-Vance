@@ -3955,6 +3955,79 @@ async def ytautoreply(ctx, *, setting: str = None):
 async def igautoreply(ctx, *, setting: str = None):
     await _autoreply_toggle(ctx, "instagram", setting)
 
+async def _heal_pending_approval(platform, comment_id):
+    """Re-attach the real Post it / Skip it buttons to a pending
+    reply whose approval message predates the buttons build (Fire
+    Phoenix, 2026-12-03): those approvals carried emoji reactions,
+    and the reaction handler is gone, so without this the waiting
+    draft could never be tapped. Fetches the stored approval
+    message in #reply-approvals and edits the current buttons view
+    onto it, content untouched. When the stored message is gone or
+    the edit fails, a fresh approval message for the SAME pending
+    row is posted (same content a new approval would carry) and
+    the row is pointed at it. Returns True when the pending now
+    has working buttons, False otherwise; best-effort, with
+    tracebacks printed in the file's usual style."""
+    if not await _ensure_self_reply_tables():
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT * FROM marvin_pending_replies
+                   WHERE platform = $1 AND comment_id = $2 AND status = 'pending';""",
+                platform, comment_id)
+    except Exception:
+        print("Heal pending approval lookup error:")
+        traceback.print_exc()
+        return False
+    if not row:
+        return False
+    channel = await _get_reply_approvals_channel()
+    if channel is None:
+        return False
+    if row["dm_message_id"]:
+        try:
+            message = await channel.fetch_message(row["dm_message_id"])
+            await message.edit(view=_self_reply_approval_view(row["id"]))
+            return True
+        except Exception:
+            print("Heal pending approval edit error:")
+            traceback.print_exc()
+    meta = SELF_REPLY_PLATFORMS[platform]
+    lines = [
+        "✍️ **Marvin drafted a reply — your call, Digidad**",
+        f"{meta['emoji']} **{meta['label']}** · {row['post_ref']}",
+    ]
+    if row["post_link"]:
+        lines.append(f"🔗 {row['post_link']}")
+    lines += [
+        f"**{row['author']}:** {row['comment_text']}",
+        "",
+        "His draft reply:",
+        f"> {(row['draft_text'] or '').replace(chr(10), ' ')}",
+        "",
+        "Tap **✅ Post it** to post it, **❌ Skip it** to skip it — or reply here with different words and I'll post those instead.",
+    ]
+    try:
+        message, channel_error_name, dm_error_name = await _send_reply_approval(
+            "\n".join(lines)[:2000], view=_self_reply_approval_view(row["id"]))
+    except Exception:
+        print("Heal pending approval repost error:")
+        traceback.print_exc()
+        return False
+    if message is None:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_pending_replies SET dm_message_id = $1 WHERE id = $2;",
+                message.id, row["id"])
+    except Exception:
+        print("Heal pending approval ID update error:")
+        traceback.print_exc()
+        return False
+    return True
+
 async def _draft_stored_comment(ctx, platform, comment_id):
     """Shared body of !ytdraft / !igdraft: send one STORED comment
     through the self-reply draft flow on demand, so Marvin writes his
@@ -4012,7 +4085,10 @@ async def _draft_stored_comment(ctx, platform, comment_id):
             f"{meta['label']} is waiting in #reply-approvals on the monitoring server, "
             "for Digidad's ✅ / ❌.")
     elif status == "pending":
-        await ctx.send("✍️ A draft for that comment is already waiting in #reply-approvals on the monitoring server.")
+        if await _heal_pending_approval(platform, comment_id):
+            await ctx.send("✍️ A draft for that comment is already waiting in #reply-approvals on the monitoring server — buttons are on it.")
+        else:
+            await ctx.send("✍️ A draft for that comment is already waiting in #reply-approvals on the monitoring server.")
     elif status == "handled":
         await ctx.send("✍️ Marvin already handled that comment — its draft was posted or skipped, so no new draft was made.")
     elif status == "draft-failed":
