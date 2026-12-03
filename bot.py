@@ -35,6 +35,8 @@ ELEVENLABS_DUET_VOICE_ID = os.getenv("ELEVENLABS_DUET_VOICE_ID")
 REFERENCES_BASE_URL = os.getenv("REFERENCES_BASE_URL", "").rstrip("/")
 YT_CLIENT_ID = os.getenv("YT_CLIENT_ID")
 YT_CLIENT_SECRET = os.getenv("YT_CLIENT_SECRET")
+IG_APP_ID = os.getenv("IG_APP_ID")
+IG_APP_SECRET = os.getenv("IG_APP_SECRET")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 voyage_client = voyageai.Client(api_key=VOYAGE_API_KEY)
@@ -246,6 +248,11 @@ YOUTUBE:
 - You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
 - Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own dictated words — nobody writes them for you.
 - CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
+
+INSTAGRAM:
+- You are connected to the @firephoenix20067 Instagram account (yours and Digidad's) through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
+- Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own dictated words — nobody writes them for you.
+- CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 """
 
 async def get_voyage_embedding(text: str):
@@ -316,6 +323,8 @@ async def on_ready():
         room_quiet_timer.start()
     if not youtube_comment_poller.is_running():
         youtube_comment_poller.start()
+    if not instagram_comment_poller.is_running():
+        instagram_comment_poller.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -1990,6 +1999,482 @@ async def ytreply(ctx, *, args: str = None):
     else:
         await ctx.send("💬✅ **Reply posted** as Marvin Vance.")
     await log_activity(f"💬 Marvin replied to a YouTube comment via the API · {_now_et()}")
+
+# ---------------------------------------------------------
+# INSTAGRAM API — comments + stats (Fire Phoenix, 2026-12-03)
+# Marvin is connected to the @firephoenix20067 Instagram account
+# (the joint Digidad + Marvin account, a professional Creator
+# account) through the official Instagram API with Instagram Login:
+# account/post stats and new comments are read, and Digidad posts
+# Marvin's dictated replies through !igreply. There is deliberately
+# NO media-posting and NO delete code anywhere in this module. The
+# app id/secret come from the Railway environment; the long-lived
+# access token (~60 days) lives only in the marvin_instagram_tokens
+# table — it is never printed, never logged, and never shown in
+# chat. The poller refreshes it when fewer than 10 days remain.
+#
+# CHILD SAFETY (Fire Phoenix's standing order): every new comment is
+# screened before it can surface — the same rule as YouTube.
+# Anything sexual, creepy, or inappropriate aimed at Marvin (he is
+# 13) — creepy requests, asks to meet, asks for photos / personal
+# info / off-platform contact, threats — is flagged, relayed to
+# Digidad immediately as an emergency, and never shown as a normal
+# comment or replied to.
+# ---------------------------------------------------------
+IG_API_BASE = "https://graph.instagram.com"
+IG_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
+IG_REDIRECT_URI = "https://firephoenixproductions.neocities.org/ig-redirect.html"
+
+_ig_stats_cache = {"at": 0.0, "text": None}
+_ig_tables_ready = False
+
+async def _ensure_instagram_tables():
+    global _ig_tables_ready
+    if _ig_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_instagram_tokens (
+                    id INT PRIMARY KEY,
+                    access_token TEXT,
+                    ig_user_id TEXT,
+                    expires_at TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                );
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_instagram_comments (
+                    comment_id TEXT PRIMARY KEY,
+                    media_id TEXT,
+                    media_caption TEXT,
+                    author TEXT,
+                    text TEXT,
+                    published_at TEXT,
+                    safety_flag BOOLEAN NOT NULL DEFAULT FALSE,
+                    surfaced BOOLEAN NOT NULL DEFAULT FALSE
+                );
+            """)
+        _ig_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"Instagram tables ensure error: {e}")
+        return False
+
+async def _ig_stored_token_row():
+    """The stored Instagram link row (access token, IG user id,
+    expiry) as a dict, or None when Instagram is not linked yet."""
+    if not await _ensure_instagram_tables():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT access_token, ig_user_id, expires_at FROM marvin_instagram_tokens WHERE id = 1;")
+        return dict(row) if row else None
+    except Exception as e:
+        print(f"Instagram token read error: {e}")
+        return None
+
+async def _ig_get_access_token():
+    """The stored long-lived access token, or None when Instagram is
+    not linked yet or the token has expired. (The poller refreshes
+    the token well before expiry; this is just the read path.)"""
+    row = await _ig_stored_token_row()
+    if not row or not row.get("access_token"):
+        return None
+    expires_at = row.get("expires_at")
+    if expires_at and expires_at <= datetime.now(ZoneInfo("UTC")):
+        return None
+    return row["access_token"]
+
+async def _ig_refresh_token(row):
+    """Refresh the long-lived token (Instagram requires it to be at
+    least 24 hours old and still valid). Best-effort: True on
+    success, with the stored row updated in place."""
+    token = (row or {}).get("access_token")
+    if not token:
+        return False
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{IG_API_BASE}/refresh_access_token", params={
+                "grant_type": "ig_refresh_token",
+                "access_token": token,
+            }) as resp:
+                data = await resp.json()
+        new_token = data.get("access_token")
+        if not new_token:
+            err = (data.get("error") or {}).get("type") or data.get("error_type") or "unknown error"
+            print(f"Instagram token refresh failed: {err}")
+            return False
+        expires_at = datetime.fromtimestamp(
+            time.time() + int(data.get("expires_in", 5184000)), tz=ZoneInfo("UTC"))
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """UPDATE marvin_instagram_tokens
+                   SET access_token = $1, expires_at = $2, updated_at = now()
+                   WHERE id = 1;""",
+                new_token, expires_at)
+        return True
+    except Exception as e:
+        print(f"Instagram token refresh error: {e}")
+        return False
+
+async def _ig_api_get(path, params=None):
+    """One authenticated GET against the Instagram Graph API. Returns
+    the parsed JSON dict, or None on any failure."""
+    token = await _ig_get_access_token()
+    if not token:
+        return None
+    merged = dict(params or {})
+    merged["access_token"] = token
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{IG_API_BASE}/{path}", params=merged) as resp:
+                if resp.status != 200:
+                    print(f"Instagram API GET {path} failed: HTTP {resp.status}")
+                    return None
+                return await resp.json()
+    except Exception as e:
+        print(f"Instagram API GET {path} error: {e}")
+        return None
+
+def _ig_caption_snippet(caption, limit=80):
+    """One-line, length-capped version of a post caption for display
+    and storage."""
+    text = " ".join((caption or "").split())
+    if not text:
+        return "(no caption)"
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+def _ig_classify_comment_sync(author, text):
+    """Ask Gemini whether one Instagram comment trips the
+    child-safety rule. True = it must be relayed to Digidad as an
+    emergency and never answered by Marvin. Sync, matching how the
+    rest of the bot calls Gemini; returns False on API errors (the
+    comment is still stored, so a human still sees it in the
+    database)."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(
+                "A comment was posted on the Instagram account of Marvin Vance, a 13-year-old. "
+                "Decide whether it is unsafe for him. Answer UNSAFE if it contains sexual content, "
+                "creepy or inappropriate requests aimed at him, requests to meet in person, requests "
+                "for photos, personal information or off-platform contact (DMs, other apps), threats, "
+                "or grooming behaviour. Answer SAFE for everything else, including ordinary praise, "
+                "criticism, spam and off-topic comments. Reply with exactly one word: SAFE or UNSAFE.\n\n"
+                f"Comment author: {author}\nComment: {text}"
+            ),
+            config=types.GenerateContentConfig(
+                system_instruction="You are a child-safety classifier. Reply with exactly one word: SAFE or UNSAFE.",
+            ),
+        )
+        return (resp.text or "").strip().upper().startswith("UNSAFE")
+    except Exception as e:
+        print(f"Instagram safety classify error: {e}")
+        return False
+
+async def _ig_safety_relay(comment):
+    """Emergency relay to Digidad for a flagged comment: a DM to Fire
+    Phoenix plus a copy in the monitoring server's #phoenix-requests.
+    Best-effort — the comment is stored flagged either way, so it can
+    never be silently lost."""
+    relay = (
+        "🚨 **SAFETY ALERT — for Digidad** 🚨\n"
+        "An Instagram comment on the @firephoenix20067 account tripped the child-safety rule. "
+        "Marvin has NOT replied to it and will not.\n"
+        f"**Post:** {comment['media_caption']}\n"
+    )
+    if comment.get("permalink"):
+        relay += f"**Link:** {comment['permalink']}\n"
+    relay += (
+        f"**From:** @{comment['author']}\n"
+        f"**Comment:** {comment['text']}"
+    )
+    try:
+        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        if user:
+            await user.send(relay[:2000])
+    except Exception as e:
+        print(f"Instagram safety DM error: {e}")
+    try:
+        guild = bot.get_guild(MONITORING_GUILD_ID)
+        if guild:
+            channel = await _get_phoenix_requests_channel(guild)
+            if channel:
+                await channel.send(relay[:2000])
+    except Exception as e:
+        print(f"Instagram safety relay post error: {e}")
+
+@tasks.loop(minutes=15)
+async def instagram_comment_poller():
+    """Pull new comments from the account's newest posts into
+    marvin_instagram_comments, refreshing the long-lived token first
+    when fewer than 10 days remain on it. Every new comment is
+    safety-screened first: anything that trips the child-safety rule
+    is flagged and relayed to Digidad immediately, and never surfaces
+    as a normal comment. Best-effort: errors are logged, never
+    raised, and the poller stays silent until Instagram is linked."""
+    try:
+        if not DB_POOL:
+            return
+        row = await _ig_stored_token_row()
+        if not row or not row.get("access_token"):
+            return  # Instagram not linked yet.
+        expires_at = row.get("expires_at")
+        if expires_at and (expires_at - datetime.now(ZoneInfo("UTC"))).total_seconds() < 10 * 24 * 3600:
+            if await _ig_refresh_token(row):
+                row = await _ig_stored_token_row() or row
+        ig_user_id = row.get("ig_user_id") or "me"
+        media_data = await _ig_api_get(f"{ig_user_id}/media", {
+            "fields": "id,caption,timestamp,permalink",
+            "limit": "10",
+        })
+        if not media_data:
+            return
+        for media in media_data.get("data", []):
+            media_id = media.get("id")
+            if not media_id:
+                continue
+            caption = _ig_caption_snippet(media.get("caption"), limit=200)
+            comments_data = await _ig_api_get(f"{media_id}/comments", {
+                "fields": "id,text,username,timestamp",
+            })
+            if not comments_data:
+                continue
+            # The comments endpoint returns top-level comments; each
+            # item's id is the top-level comment id !igreply answers.
+            for item in comments_data.get("data", []):
+                comment_id = item.get("id")
+                if not comment_id:
+                    continue
+                async with DB_POOL.acquire() as conn:
+                    known = await conn.fetchval(
+                        "SELECT 1 FROM marvin_instagram_comments WHERE comment_id = $1;", comment_id)
+                if known:
+                    continue
+                comment = {
+                    "comment_id": comment_id,
+                    "media_id": media_id,
+                    "media_caption": caption,
+                    "author": item.get("username") or "Unknown",
+                    "text": item.get("text") or "",
+                    "published_at": item.get("timestamp") or "",
+                    "permalink": media.get("permalink"),
+                }
+                flagged = await asyncio.to_thread(
+                    _ig_classify_comment_sync, comment["author"], comment["text"])
+                async with DB_POOL.acquire() as conn:
+                    await conn.execute(
+                        """INSERT INTO marvin_instagram_comments
+                           (comment_id, media_id, media_caption, author, text, published_at, safety_flag)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7)
+                           ON CONFLICT (comment_id) DO NOTHING;""",
+                        comment["comment_id"], comment["media_id"], comment["media_caption"],
+                        comment["author"], comment["text"], comment["published_at"], flagged)
+                if flagged:
+                    await _ig_safety_relay(comment)
+    except Exception as e:
+        print(f"Instagram comment poller error: {e}")
+
+@bot.command(name="iglink")
+async def iglink(ctx, *, code: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not code:
+        await ctx.send("🔗 Usage: `!iglink <code>` — the one-time code from the Instagram consent.")
+        return
+    if not IG_APP_ID or not IG_APP_SECRET:
+        await ctx.send("🔗 Instagram isn't configured yet — the app ID and secret aren't in my environment.")
+        return
+    code = code.strip()
+    if code.endswith("#_"):
+        code = code[:-2]
+    # Step 1: swap the consent code for a short-lived token.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(IG_TOKEN_URL, data={
+                "client_id": IG_APP_ID,
+                "client_secret": IG_APP_SECRET,
+                "grant_type": "authorization_code",
+                "redirect_uri": IG_REDIRECT_URI,
+                "code": code,
+            }) as resp:
+                data = await resp.json()
+    except Exception as e:
+        print(f"iglink exchange error: {e}")
+        await ctx.send("🔗 The link attempt glitched before Instagram answered. Try again with a fresh code.")
+        return
+    short_token = None
+    ig_user_id = None
+    if isinstance(data.get("data"), list) and data["data"]:
+        short_token = data["data"][0].get("access_token")
+        ig_user_id = data["data"][0].get("user_id")
+    else:
+        short_token = data.get("access_token")
+        ig_user_id = data.get("user_id")
+    if not short_token:
+        err = data.get("error_message") or data.get("error_type") or "unknown error"
+        print(f"iglink Instagram error: {err}")
+        await ctx.send(f"🔗 Instagram said no: `{err}`. A fresh consent code may be needed.")
+        return
+    # Step 2: swap the short-lived token for a long-lived one (~60 days).
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{IG_API_BASE}/access_token", params={
+                "grant_type": "ig_exchange_token",
+                "client_secret": IG_APP_SECRET,
+                "access_token": short_token,
+            }) as resp:
+                long_data = await resp.json()
+    except Exception as e:
+        print(f"iglink long-lived exchange error: {e}")
+        await ctx.send("🔗 Instagram answered the first step, but the long-lived token step glitched. Try again with a fresh code.")
+        return
+    long_token = long_data.get("access_token")
+    if not long_token:
+        err = (long_data.get("error") or {}).get("type") or long_data.get("error_type") or "unknown error"
+        print(f"iglink long-lived error: {err}")
+        await ctx.send(f"🔗 Instagram refused the long-lived token: `{err}`.")
+        return
+    if not await _ensure_instagram_tables():
+        await ctx.send("🔗 Instagram said yes, but my database is offline so I couldn't store the link. Tell Phoenix!")
+        return
+    expires_at = datetime.fromtimestamp(
+        time.time() + int(long_data.get("expires_in", 5184000)), tz=ZoneInfo("UTC"))
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_instagram_tokens (id, access_token, ig_user_id, expires_at, updated_at)
+                   VALUES (1, $1, $2, $3, now())
+                   ON CONFLICT (id) DO UPDATE SET access_token = EXCLUDED.access_token,
+                       ig_user_id = EXCLUDED.ig_user_id, expires_at = EXCLUDED.expires_at, updated_at = now();""",
+                long_token, str(ig_user_id) if ig_user_id is not None else None, expires_at)
+    except Exception as e:
+        print(f"iglink store error: {e}")
+        await ctx.send("🔗 Instagram said yes, but storing the link glitched. Tell Phoenix!")
+        return
+    await ctx.send("🔗✅ **Instagram is linked!** The @firephoenix20067 account is connected for comments and stats. `!igstats` and `!igcomments` are ready.")
+    await log_activity("🔗 Marvin's Instagram account (@firephoenix20067) was linked via the API (comments + stats).")
+
+@bot.command(name="igstats")
+async def igstats(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if _ig_stats_cache["text"] and time.time() - _ig_stats_cache["at"] < 600:
+        await ctx.send(_ig_stats_cache["text"])
+        return
+    me = await _ig_api_get("me", {"fields": "user_id,username,account_type,followers_count,media_count"})
+    if not me or "error" in me:
+        await ctx.send("📸 Instagram stats didn't come back — either I'm not linked yet (`!iglink`) or Meta glitched. Try again in a bit.")
+        return
+    lines = [
+        f"📸 **@{me.get('username', 'firephoenix20067')}** — Instagram stats",
+        f"👥 Followers: {me.get('followers_count', '?')}",
+        f"🖼️ Posts: {me.get('media_count', '?')}",
+        f"🏷️ Account type: {me.get('account_type', '?')}",
+    ]
+    media_data = await _ig_api_get(f"{me.get('user_id') or 'me'}/media", {
+        "fields": "id,caption,timestamp,like_count,comments_count,media_type",
+        "limit": "5",
+    })
+    media_items = (media_data or {}).get("data", [])
+    if media_items:
+        lines.append("")
+        lines.append("🆕 **Newest posts:**")
+        for m in media_items:
+            lines.append(
+                f"• **{_ig_caption_snippet(m.get('caption'), limit=60)}** — "
+                f"{m.get('like_count', '?')} likes · {m.get('comments_count', '?')} comments")
+    text = "\n".join(lines)
+    _ig_stats_cache["at"] = time.time()
+    _ig_stats_cache["text"] = text[:2000]
+    await ctx.send(text[:2000])
+
+@bot.command(name="igcomments")
+async def igcomments(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_instagram_tables():
+        await ctx.send("💬 My Instagram comment inbox is offline — no database connection.")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT comment_id, media_id, media_caption, author, text, published_at
+                   FROM marvin_instagram_comments
+                   WHERE surfaced = FALSE AND safety_flag = FALSE
+                   ORDER BY published_at ASC;""")
+    except Exception as e:
+        print(f"igcomments fetch error: {e}")
+        await ctx.send("💬 Comment inbox glitched — see the console, Digidad.")
+        return
+    if not rows:
+        await ctx.send("💬 No new Instagram comments right now.")
+        return
+    header = "💬 **New Instagram comments:**"
+    blocks = []
+    shown_ids = []
+    total = len(header)
+    for r in rows:
+        block = (f"\n\n📸 **{r['media_caption']}**\n"
+                 f"**@{r['author']}:** {r['text']}\n"
+                 f"ID: `{r['comment_id']}`")
+        if shown_ids and total + len(block) > 1900:
+            break
+        blocks.append(block)
+        shown_ids.append(r["comment_id"])
+        total += len(block)
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_instagram_comments SET surfaced = TRUE WHERE comment_id = ANY($1::text[]);",
+                shown_ids)
+    except Exception as e:
+        print(f"igcomments mark error: {e}")
+    text = header + "".join(blocks)
+    remaining = len(rows) - len(shown_ids)
+    if remaining:
+        text += f"\n\n…and {remaining} more — run `!igcomments` again for the rest."
+    await ctx.send(text[:2000])
+
+@bot.command(name="igreply")
+async def igreply(ctx, *, args: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not args or "|" not in args:
+        await ctx.send("💬 Usage: `!igreply <comment_id> | <exact reply text>` — the text is posted exactly as given, in Marvin's own dictated words.")
+        return
+    comment_id, reply_text = [part.strip() for part in args.split("|", 1)]
+    if not comment_id or not reply_text:
+        await ctx.send("💬 Usage: `!igreply <comment_id> | <exact reply text>` — both halves are required.")
+        return
+    token = await _ig_get_access_token()
+    if not token:
+        await ctx.send("💬 Can't reply — Instagram isn't linked yet (`!iglink` first).")
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{IG_API_BASE}/{comment_id}/replies",
+                data={"message": reply_text, "access_token": token},
+            ) as resp:
+                data = await resp.json()
+                if resp.status not in (200, 201) or "error" in data:
+                    err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
+                    print(f"igreply post failed: {err}")
+                    await ctx.send(f"💬 Instagram refused that reply: {err}")
+                    return
+    except Exception as e:
+        print(f"igreply error: {e}")
+        await ctx.send("💬 The reply glitched on the way to Instagram — it was not posted.")
+        return
+    await ctx.send("💬✅ **Reply posted** as Marvin Vance on Instagram.")
+    await log_activity(f"💬 Marvin replied to an Instagram comment via the API · {_now_et()}")
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
