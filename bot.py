@@ -249,19 +249,19 @@ Same rules: invisible plumbing, never mention it, every word yours.
 YOUTUBE:
 - You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
 - Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your videos. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your videos. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
 
 INSTAGRAM:
 - You are connected to the @firephoenix20067 Instagram account (yours and Digidad's) through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
 - Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your posts. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your posts. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 
 FACEBOOK:
 - You are connected to your own Facebook Page (Marvin Vance) through the official Facebook Graph API — for comments and stats only. You cannot post to the Page feed, and you cannot touch Digidad's personal profile, friends, or messages through it.
 - Digidad and Phoenix can pull the Page stats with !fbstats and new comments with !fbcomments, and post your replies with !fbreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your Page posts. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your Page posts. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 """
 
@@ -880,6 +880,26 @@ async def on_message(message):
         return
 
     is_dm = isinstance(message.channel, discord.DMChannel)
+
+    # Self-reply approval by words: a plain-text message from Digidad
+    # in the monitoring server's #reply-approvals channel is his
+    # replacement wording for the newest pending reply (Fire Phoenix,
+    # 2026-12-03 — approvals moved out of his DM, which keeps
+    # refusing bot-started messages). This runs before the channel
+    # whitelist below because the monitoring server is not a chat
+    # channel; "!" commands stay exempt and are never treated as
+    # wording. When nothing is pending the message falls through and
+    # is ignored like any other monitoring-server message.
+    if (not is_dm and message.author.id == DIGIDAD_USER_ID
+            and message.content.strip() and not message.content.startswith("!")):
+        try:
+            approvals_channel_id = await _stored_reply_approvals_channel_id()
+            if approvals_channel_id is not None and message.channel.id == approvals_channel_id:
+                if await _handle_digidad_pending_reply_text(message):
+                    return
+        except Exception as e:
+            print(f"Pending reply text error: {e}")
+
     if not is_dm and message.channel.id not in ALLOWED_CHANNELS:
         return
 
@@ -914,16 +934,10 @@ async def on_message(message):
     # conversation log — whether or not he is awake in this channel right now
     await log_message_event(message, is_dm)
 
-    # Self-reply approval: a plain-text message from Digidad in his DM
-    # while a comment reply is pending is his replacement wording for
-    # the newest pending one — post it and stop there; it is not also
-    # treated as an ordinary chat message.
-    if is_dm and message.author.id == DIGIDAD_USER_ID and message.content.strip():
-        try:
-            if await _handle_digidad_pending_reply_text(message):
-                return
-        except Exception as e:
-            print(f"Pending reply text error: {e}")
+    # (Self-reply replacement wording used to be read from Digidad's
+    # DM here; it moved to the #reply-approvals channel — see the
+    # check near the top of this handler. His DM is plain
+    # conversation again.)
 
     channel_id = message.channel.id
     if not is_dm and not channel_active_states.get(channel_id, False):
@@ -3311,23 +3325,28 @@ async def fbautoreply(ctx, *, setting: str = None):
 # Marvin now answers comments on his own YouTube videos, Instagram
 # posts and Facebook Page posts himself: when a poll cycle stores a
 # NEW comment that PASSED the child-safety screen, he drafts a reply in his own
-# voice and shows it to Digidad in a Discord DM first. Nothing posts
-# until Digidad approves it — ✅ posts Marvin's draft, ❌ skips it,
-# and a plain-text message from Digidad in that DM is posted
-# instead, word for word, as the reply to the newest pending
-# comment. Flagged comments NEVER enter this flow: the safety
-# screen still runs first and the emergency relay still owns them.
+# voice and shows it to Digidad first in the monitoring server's
+# #reply-approvals channel. Nothing posts until Digidad approves
+# it — ✅ posts Marvin's draft, ❌ skips it, and a plain-text
+# message from Digidad in that channel is posted instead, word for
+# word, as the reply to the newest pending comment. Flagged
+# comments NEVER enter this flow: the safety screen still runs
+# first and the emergency relay still owns them.
 # Per-platform kill switches: !ytautoreply / !igautoreply (admins).
 # On-demand drafts: !ytdraft / !igdraft <comment_id> (admins) send
 # ANY stored comment — older ones the pollers already surfaced, and
 # the shared account's own — through this same draft + approval
 # flow when an admin asks by hand (Fire Phoenix, 2026-12-03: no
 # dictation, Marvin writes his own replies).
-# DM delivery: Digidad's privacy blocks bot-initiated DMs
-# (user.send raises Forbidden), so approval + safety DMs are sent
-# into his EXISTING DM channel with Marvin — its ID is captured
-# from his own messages in on_message — with user.send kept only
-# as a fallback (see _send_digidad_dm).
+# Approval delivery (Fire Phoenix, 2026-12-03): approvals run
+# through the private #reply-approvals channel on the monitoring
+# server — the bot ensures it exists (see
+# _get_reply_approvals_channel) and posts each approval there,
+# because the DM route proved unreliable (Digidad's privacy blocks
+# bot-initiated DMs; user.send raises Forbidden). The DM helper
+# (_send_digidad_dm) remains only as a fallback so an approval is
+# never lost outright; safety relays still use it plus their
+# #phoenix-requests copies, unchanged.
 # ---------------------------------------------------------
 SELF_REPLY_PLATFORMS = {
     "youtube": {
@@ -3384,6 +3403,166 @@ async def _ensure_self_reply_tables():
     except Exception as e:
         print(f"Self-reply tables ensure error: {e}")
         return False
+
+REPLY_APPROVALS_CHANNEL_NAME = "reply-approvals"
+REPLY_APPROVALS_CHANNEL_KEY = "reply_approvals_channel_id"
+_reply_approvals_channel_id = None
+
+async def _remember_reply_approvals_channel_id(channel_id):
+    """Persist the #reply-approvals channel ID in
+    marvin_platform_settings, the bot's existing key-value settings
+    table, alongside the self-reply toggles and the Digidad DM
+    channel ID."""
+    if not await _ensure_self_reply_tables():
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_platform_settings (key, value) VALUES ($1, $2)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;""",
+                REPLY_APPROVALS_CHANNEL_KEY, str(channel_id))
+    except Exception as e:
+        print(f"Reply approvals channel store error: {e}")
+
+async def _stored_reply_approvals_channel_id():
+    """The persisted #reply-approvals channel ID (int), or None.
+    on_message uses this to recognise Digidad's replacement wording
+    in that channel; it only READS, so an ordinary message can
+    never create the channel as a side effect."""
+    global _reply_approvals_channel_id
+    if _reply_approvals_channel_id:
+        return _reply_approvals_channel_id
+    if not await _ensure_self_reply_tables():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT value FROM marvin_platform_settings WHERE key = $1;",
+                REPLY_APPROVALS_CHANNEL_KEY)
+    except Exception as e:
+        print(f"Reply approvals channel ID read error: {e}")
+        return None
+    if not value:
+        return None
+    try:
+        _reply_approvals_channel_id = int(value)
+    except (TypeError, ValueError):
+        return None
+    return _reply_approvals_channel_id
+
+async def _get_reply_approvals_channel():
+    """Resolve the private #reply-approvals channel on the
+    monitoring server, creating it when missing (Fire Phoenix,
+    2026-12-03 — approvals moved out of DMs). Lookup order: the
+    in-memory cache, the ID persisted in settings, a by-name scan
+    of the guild. Creation lands in the same category as
+    #phoenix-requests when that is resolvable (the MONITORING
+    category, then #marvin-activity's category — the fallbacks the
+    #phoenix-requests helper uses) and carries private overwrites:
+    @everyone cannot view it; Digidad, Phoenix Flash and the bot
+    can. Returns None when the guild is unreachable or creation
+    fails — callers fall back to the DM route so an approval is
+    never lost outright."""
+    global _reply_approvals_channel_id
+    guild = bot.get_guild(MONITORING_GUILD_ID)
+    if guild is None:
+        return None
+    if _reply_approvals_channel_id:
+        channel = guild.get_channel(_reply_approvals_channel_id)
+        if channel is not None:
+            return channel
+        _reply_approvals_channel_id = None
+    stored_id = await _stored_reply_approvals_channel_id()
+    if stored_id:
+        channel = guild.get_channel(stored_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(stored_id)
+            except Exception:
+                channel = None
+        if (channel is not None and isinstance(channel, discord.TextChannel)
+                and channel.guild.id == MONITORING_GUILD_ID):
+            _reply_approvals_channel_id = channel.id
+            return channel
+    for channel in guild.text_channels:
+        if channel.name == REPLY_APPROVALS_CHANNEL_NAME:
+            _reply_approvals_channel_id = channel.id
+            await _remember_reply_approvals_channel_id(channel.id)
+            return channel
+    category = None
+    for channel in guild.text_channels:
+        if channel.name == PHOENIX_REQUESTS_CHANNEL_NAME:
+            category = channel.category
+            break
+    if category is None:
+        category = discord.utils.get(guild.categories, name=MONITORING_CATEGORY_NAME)
+    if category is None:
+        activity = await _get_activity_channel(guild)
+        if activity is not None:
+            category = activity.category
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+    }
+    if guild.me is not None:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True,
+            read_message_history=True, add_reactions=True)
+    for user_id in (DIGIDAD_USER_ID, PHOENIX_USER_ID):
+        target = guild.get_member(user_id)
+        if target is None:
+            try:
+                target = await guild.fetch_member(user_id)
+            except Exception:
+                target = None
+        if target is None:
+            target = bot.get_user(user_id)
+        if target is None:
+            try:
+                target = await bot.fetch_user(user_id)
+            except Exception:
+                target = None
+        if target is not None:
+            overwrites[target] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True,
+                read_message_history=True, add_reactions=True)
+    try:
+        channel = await guild.create_text_channel(
+            REPLY_APPROVALS_CHANNEL_NAME,
+            category=category,
+            overwrites=overwrites,
+            topic=("Marvin's draft comment replies wait here for Digidad's approval — "
+                   "✅ post it, ❌ skip it, or reply with different words."))
+        _reply_approvals_channel_id = channel.id
+        await _remember_reply_approvals_channel_id(channel.id)
+        return channel
+    except Exception:
+        print("Reply approvals channel create error:")
+        traceback.print_exc()
+    return None
+
+async def _send_reply_approval(content):
+    """Deliver one self-reply approval message and report how it
+    went. Primary route: the #reply-approvals channel on the
+    monitoring server (Fire Phoenix, 2026-12-03). Fallback: the
+    Digidad DM helper, so a channel problem never loses an approval
+    entirely. Returns (message, error_name) exactly like
+    _send_digidad_dm: the sent discord.Message and None on success,
+    or (None, the last failure's exception class name) when both
+    routes fail, so callers keep their rollback / error-naming
+    behaviour."""
+    last_error = None
+    channel = await _get_reply_approvals_channel()
+    if channel is not None:
+        try:
+            return await channel.send(content), None
+        except Exception as e:
+            print("Reply approvals channel send error:")
+            traceback.print_exc()
+            last_error = type(e).__name__
+    message, dm_error_name = await _send_digidad_dm(content)
+    if message is not None:
+        return message, None
+    return None, last_error or dm_error_name
 
 async def _get_autoreply_enabled(platform):
     """Self-reply toggle for one platform. Defaults to ON (Digidad
@@ -3453,8 +3632,8 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                                   author, text, is_self=False, on_demand=False):
     """Self-reply entry point, called by all three comment pollers for
     every NEW comment that passed the safety screen. Drafts Marvin's
-    reply, stores the pending record, and DMs it to Digidad for
-    approval. Best-effort: any failure leaves the comment in the
+    reply, stores the pending record, and posts it to the
+    #reply-approvals channel for Digidad's approval. Best-effort: any failure leaves the comment in the
     normal !ytcomments / !igcomments queue, exactly as before this
     feature existed.
 
@@ -3508,7 +3687,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "",
             "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
         ]
-        dm_message, dm_error_name = await _send_digidad_dm("\n".join(lines)[:2000])
+        dm_message, dm_error_name = await _send_reply_approval("\n".join(lines)[:2000])
         if dm_message is None:
             # No approval path — undo the pending record so the
             # comment falls back to the normal queue instead of
@@ -3529,10 +3708,10 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                 await dm_message.add_reaction(emoji)
             except Exception:
                 # A missing reaction never undoes a delivered
-                # approval DM — the pending record already stands
+                # approval message — the pending record already stands
                 # and Digidad can still answer with words instead.
                 # Log it so the failure is visible, not silent.
-                print(f"Self-reply approval DM reaction error ({emoji}):")
+                print(f"Self-reply approval message reaction error ({emoji}):")
                 traceback.print_exc()
         return "queued"
     except Exception as e:
@@ -3570,7 +3749,7 @@ async def _post_pending_reply(row, text, new_status):
     return True, None
 
 async def _confirm_in_dm(channel, approval_message, text_out):
-    """Short confirmation in Digidad's DM thread, replying to the
+    """Short confirmation in the approval thread, replying to the
     approval message when it could be fetched. Best-effort."""
     try:
         if approval_message is not None:
@@ -3583,8 +3762,9 @@ async def _confirm_in_dm(channel, approval_message, text_out):
 @bot.event
 async def on_raw_reaction_add(payload):
     """Digidad approves or skips a pending self-reply by reacting on
-    its approval DM: ✅ posts Marvin's draft, ❌ skips it. Only
-    Digidad's reactions on tracked approval messages count."""
+    its approval message in #reply-approvals: ✅ posts Marvin's
+    draft, ❌ skips it. Only Digidad's reactions on tracked
+    approval messages count."""
     try:
         if payload.user_id != DIGIDAD_USER_ID:
             return
@@ -3637,11 +3817,11 @@ async def on_raw_reaction_add(payload):
         print(f"Self-reply reaction error: {e}")
 
 async def _handle_digidad_pending_reply_text(message):
-    """Digidad answered a pending-reply approval DM with plain words
-    instead of a reaction: those exact words are posted as the reply
-    to the most recent pending comment. Returns True when the message
-    was consumed as replacement wording, so on_message does not also
-    treat it as an ordinary chat message."""
+    """Digidad answered a pending reply in #reply-approvals with
+    plain words instead of a reaction: those exact words are posted
+    as the reply to the most recent pending comment. Returns True
+    when the message was consumed as replacement wording, so
+    on_message does not also treat it as an ordinary message."""
     if not await _ensure_self_reply_tables():
         return False
     async with DB_POOL.acquire() as conn:
@@ -3685,11 +3865,12 @@ async def _autoreply_toggle(ctx, platform, setting):
     if enabled:
         await ctx.send(
             f"✍️ {meta['label']} self-reply is **ON** — Marvin drafts a reply to each new "
-            "comment and shows it to Digidad in a DM; nothing posts until Digidad approves it.")
+            "comment and shows it to Digidad in #reply-approvals on the monitoring server; "
+            "nothing posts until Digidad approves it.")
     else:
         await ctx.send(
             f"✍️ {meta['label']} self-reply is **OFF** — new comments just queue for "
-            f"the comments command, with no drafts and no approval DMs.")
+            f"the comments command, with no drafts and no approval messages.")
 
 @bot.command(name="ytautoreply")
 async def ytautoreply(ctx, *, setting: str = None):
@@ -3753,9 +3934,10 @@ async def _draft_stored_comment(ctx, platform, comment_id):
     if status == "queued":
         await ctx.send(
             f"✍️✅ **Draft created** — Marvin's own reply to {row['author']} on "
-            f"{meta['label']} is in Digidad's DM, waiting on his ✅ / ❌.")
+            f"{meta['label']} is waiting in #reply-approvals on the monitoring server, "
+            "for Digidad's ✅ / ❌.")
     elif status == "pending":
-        await ctx.send("✍️ A draft for that comment is already waiting on Digidad in his DM.")
+        await ctx.send("✍️ A draft for that comment is already waiting in #reply-approvals on the monitoring server.")
     elif status == "handled":
         await ctx.send("✍️ Marvin already handled that comment — its draft was posted or skipped, so no new draft was made.")
     elif status == "draft-failed":
@@ -3763,7 +3945,7 @@ async def _draft_stored_comment(ctx, platform, comment_id):
     elif status.startswith("dm-failed"):
         detail = status.split(":", 1)[1] if ":" in status else ""
         note = f" (Discord error: {detail})" if detail else ""
-        await ctx.send(f"✍️ The draft was written but the approval DM didn't go through{note} — nothing was stored, so the comment stays in the normal queue.")
+        await ctx.send(f"✍️ The draft was written but the approval message didn't go through{note} — nothing was stored, so the comment stays in the normal queue.")
     else:
         await ctx.send("✍️ That draft didn't happen — the self-reply plumbing glitched. Nothing was stored.")
 
