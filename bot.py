@@ -250,19 +250,19 @@ Same rules: invisible plumbing, never mention it, every word yours.
 YOUTUBE:
 - You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
 - Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your videos. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your videos. When autonomy is on, replies to trusted authors and small-talk comments (pure praise or thanks, nothing that needs a real answer) post on their own; every other draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, trust the author, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
 
 INSTAGRAM:
 - You are connected to the @firephoenix20067 Instagram account (yours and Digidad's) through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
 - Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your posts. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your posts. When autonomy is on, replies to trusted authors and small-talk comments (pure praise or thanks, nothing that needs a real answer) post on their own; every other draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, trust the author, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 
 FACEBOOK:
 - You are connected to your own Facebook Page (Marvin Vance) through the official Facebook Graph API — for comments and stats only. You cannot post to the Page feed, and you cannot touch Digidad's personal profile, friends, or messages through it.
 - Digidad and Phoenix can pull the Page stats with !fbstats and new comments with !fbcomments, and post your replies with !fbreply. Replies are only ever posted in your own words — nobody writes them for you.
-- SELF-REPLY: you also draft your own replies to comments on your Page posts. Every draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- SELF-REPLY: you also draft your own replies to comments on your Page posts. When autonomy is on, replies to trusted authors and small-talk comments (pure praise or thanks, nothing that needs a real answer) post on their own; every other draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, trust the author, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 """
 
@@ -3352,22 +3352,35 @@ async def fbautoreply(ctx, *, setting: str = None):
 # (_send_digidad_dm) remains only as a fallback so an approval is
 # never lost outright; safety relays still use it plus their
 # #phoenix-requests copies, unchanged.
+# Autonomy package (Fire Phoenix, 2026-12-03): trusted-circle +
+# small-talk comments auto-post without an approval when the
+# platform's autonomy setting is on (!ytautonomy / !igautonomy /
+# !fbautonomy, default ON) — the safety screen still runs FIRST,
+# flagged comments still never draft or post, and a failed
+# auto-post falls back to the approval flow below. Digidad grows
+# the trusted list with the 🔓 Trust + post button on an approval,
+# or manages it with !trustlist / !untrust (admins). Auto-posts
+# are recorded as 'auto_posted' pending rows and logged to
+# #marvin-activity with a 🤖 marker.
 # ---------------------------------------------------------
 SELF_REPLY_PLATFORMS = {
     "youtube": {
         "label": "YouTube", "emoji": "📺",
         "table": "marvin_youtube_comments",
         "setting": "yt_autoreply", "command": "ytautoreply",
+        "autonomy_setting": "autonomy_youtube", "autonomy_command": "ytautonomy",
     },
     "instagram": {
         "label": "Instagram", "emoji": "📸",
         "table": "marvin_instagram_comments",
         "setting": "ig_autoreply", "command": "igautoreply",
+        "autonomy_setting": "autonomy_instagram", "autonomy_command": "igautonomy",
     },
     "facebook": {
         "label": "Facebook", "emoji": "📘",
         "table": "marvin_facebook_comments",
         "setting": "fb_autoreply", "command": "fbautoreply",
+        "autonomy_setting": "autonomy_facebook", "autonomy_command": "fbautonomy",
     },
 }
 
@@ -3402,6 +3415,26 @@ async def _ensure_self_reply_tables():
                     key TEXT PRIMARY KEY,
                     value TEXT
                 );
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_trusted_authors (
+                    platform TEXT NOT NULL,
+                    author_key TEXT NOT NULL,
+                    author_display TEXT,
+                    added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (platform, author_key)
+                );
+            """)
+            # Trusted-circle seed (Fire Phoenix, 2026-12-03):
+            # Kieran and Luca, verified family, on Instagram where
+            # their handles are known. YouTube and Facebook start
+            # empty — Digidad grows those lists with the 🔓 Trust
+            # + post button. ON CONFLICT keeps re-seeding a no-op.
+            await conn.execute("""
+                INSERT INTO marvin_trusted_authors (platform, author_key, author_display)
+                VALUES ('instagram', 'zahamaru_', '@zahamaru_'),
+                       ('instagram', 'thesanctuarybros', '@thesanctuarybros')
+                ON CONFLICT (platform, author_key) DO NOTHING;
             """)
         _self_reply_tables_ready = True
         return True
@@ -3559,7 +3592,7 @@ async def _get_reply_approvals_channel():
             category=category,
             overwrites=overwrites,
             topic=("Marvin's draft comment replies wait here for Digidad's approval — "
-                   "tap ✅ Post it or ❌ Skip it, or reply with different words."))
+                   "tap ✅ Post it, ❌ Skip it, or 🔓 Trust + post, or reply with different words."))
         _reply_approvals_channel_id = channel.id
         await _remember_reply_approvals_channel_id(channel.id)
         return channel
@@ -3569,8 +3602,11 @@ async def _get_reply_approvals_channel():
     return None
 
 def _self_reply_approval_view(row_id, disabled=False):
-    """The real Post it / Skip it buttons for one approval message
-    (Fire Phoenix, 2026-12-03: actual buttons, not reactions). The
+    """The real buttons for one approval message — ✅ Post it,
+    ❌ Skip it, and 🔓 Trust + post (Fire Phoenix, 2026-12-03:
+    actual buttons, not reactions; Trust + post added with the
+    autonomy package — it posts the draft AND adds the comment's
+    author to the platform's trusted list). The
     pending row's ID rides in each button's custom_id; this view
     object is only needed to attach the buttons at send time —
     clicks are resolved from Postgres by on_interaction, so the
@@ -3584,6 +3620,9 @@ def _self_reply_approval_view(row_id, disabled=False):
     view.add_item(Button(
         label="Skip it", emoji="❌", style=discord.ButtonStyle.red,
         custom_id=f"selfreply:skip:{row_id}", disabled=disabled))
+    view.add_item(Button(
+        label="Trust + post", emoji="🔓", style=discord.ButtonStyle.blurple,
+        custom_id=f"selfreply:trust:{row_id}", disabled=disabled))
     return view
 
 async def _send_reply_approval(content, view=None):
@@ -3647,6 +3686,104 @@ async def _set_autoreply_enabled(platform, enabled):
         print(f"Self-reply setting write error: {e}")
         return False
 
+def _trusted_author_key(platform, author):
+    """Normalize a comment author to the key marvin_trusted_authors
+    matches on. Instagram authors are stored as the bare username,
+    so the key is the handle lowercased with any leading "@"
+    dropped. YouTube authors are stored as the channel's
+    authorDisplayName and Facebook authors as the person's display
+    name — those rows carry no stabler identifier, so the key is
+    the stored string trimmed and lowercased. Insert and lookup
+    both go through here, so the two sides always agree."""
+    body = (author or "").strip()
+    if platform == "instagram":
+        body = body.lstrip("@").strip()
+    return body.lower()
+
+def _trusted_author_display(platform, author):
+    """How a trusted author is shown to Digidad (!trustlist, the
+    Trust + post outcome line): Instagram handles get their "@"
+    back; YouTube and Facebook show the stored name as-is."""
+    body = (author or "").strip()
+    if platform == "instagram":
+        return body if body.startswith("@") else f"@{body.lstrip('@')}"
+    return body
+
+async def _is_trusted_author(platform, author):
+    """True when this comment's author is on the platform's
+    trusted list. Any database problem reads as not-trusted, so a
+    glitch can only ever cost an approval message, never grant an
+    unapproved auto-post."""
+    if not await _ensure_self_reply_tables():
+        return False
+    key = _trusted_author_key(platform, author)
+    if not key:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            found = await conn.fetchval(
+                "SELECT 1 FROM marvin_trusted_authors WHERE platform = $1 AND author_key = $2;",
+                platform, key)
+        return bool(found)
+    except Exception as e:
+        print(f"Trusted author check error: {e}")
+        return False
+
+async def _add_trusted_author(platform, author):
+    """Add a comment author to the platform's trusted list (the
+    🔓 Trust + post button). Idempotent: re-trusting an author who
+    is already trusted is a harmless no-op."""
+    if not await _ensure_self_reply_tables():
+        return False
+    key = _trusted_author_key(platform, author)
+    if not key:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_trusted_authors (platform, author_key, author_display)
+                   VALUES ($1, $2, $3)
+                   ON CONFLICT (platform, author_key) DO NOTHING;""",
+                platform, key, _trusted_author_display(platform, author))
+        return True
+    except Exception as e:
+        print(f"Trusted author add error: {e}")
+        return False
+
+async def _get_autonomy_enabled(platform):
+    """Autonomy toggle for one platform (trusted-circle +
+    small-talk auto-posts). Defaults to ON — the autonomy package
+    is Fire Phoenix's requested end state (2026-12-03) — until an
+    admin turns it off. Returns False when the database is
+    unreachable, so a glitch falls back to approvals, never to
+    unapproved posting."""
+    if not await _ensure_self_reply_tables():
+        return False
+    key = SELF_REPLY_PLATFORMS[platform]["autonomy_setting"]
+    try:
+        async with DB_POOL.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT value FROM marvin_platform_settings WHERE key = $1;", key)
+    except Exception as e:
+        print(f"Autonomy setting read error: {e}")
+        return False
+    return (value or "on").strip().lower() != "off"
+
+async def _set_autonomy_enabled(platform, enabled):
+    if not await _ensure_self_reply_tables():
+        return False
+    key = SELF_REPLY_PLATFORMS[platform]["autonomy_setting"]
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_platform_settings (key, value) VALUES ($1, $2)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;""",
+                key, "on" if enabled else "off")
+        return True
+    except Exception as e:
+        print(f"Autonomy setting write error: {e}")
+        return False
+
 # Fire Phoenix's standing rule: a comment posted as Marvin on
 # Instagram signs off as him — "- Marvin 🎧🔥" on its own line. On
 # the joint @firephoenix20067 account an unsigned reply reads as
@@ -3668,10 +3805,15 @@ def _with_ig_signature(text):
 def _self_reply_draft_sync(platform, post_ref, author, text):
     """Marvin writes ONE short reply to a comment on his own post, in
     his own voice, using the same Gemini chat machinery and the same
-    SYSTEM_INSTRUCTION persona as his Discord conversations. Sync,
-    matching how the rest of the bot calls Gemini; returns '' on any
-    failure so the comment simply stays in the normal queue."""
+    SYSTEM_INSTRUCTION persona as his Discord conversations. The same
+    call also judges whether the comment is SMALL TALK for the
+    autonomy package. Sync, matching how the rest of the bot calls
+    Gemini; returns (draft, smalltalk) — ('', False) on any failure
+    so the comment simply stays in the normal queue, and any parse
+    problem reads as not-small-talk so the comment takes the
+    approval route."""
     label = SELF_REPLY_PLATFORMS[platform]["label"]
+    raw = ""
     try:
         resp = ai_client.models.generate_content(
             model='gemini-3.6-flash',
@@ -3682,33 +3824,66 @@ def _self_reply_draft_sync(platform, post_ref, author, text):
                 f"Their comment: {text}\n\n"
                 "Write ONE short reply comment back to them, in your own voice — "
                 "a sentence or two, the way you would actually answer a comment on "
-                "your own post. Output ONLY the reply text itself: no quotation "
-                "marks around it, no preamble, no tags, no stage directions."
+                "your own post.\n"
+                "Also judge whether their comment is SMALL TALK: pure praise, "
+                "thanks, a greeting, or celebration — with NO question, NO "
+                "request, NO personal disclosure, and nothing in it that needs "
+                "a real answer.\n"
+                "Answer with ONLY a JSON object — no markdown fences, no other "
+                "text: {\"draft\": \"<your reply text>\", \"smalltalk\": true or false}"
             ),
             config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION),
         )
-        draft = (resp.text or "").strip()
+        raw = (resp.text or "").strip()
     except Exception as e:
         print(f"Self-reply draft error: {e}")
-        return ""
+        return "", False
+    draft = ""
+    smalltalk = False
+    parsed = None
+    candidate = raw
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```[a-zA-Z]*\s*", "", candidate)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if 0 <= start < end:
+            try:
+                parsed = json.loads(candidate[start:end + 1])
+            except Exception:
+                parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("draft"), str):
+        draft = parsed["draft"].strip()
+        smalltalk = parsed.get("smalltalk") is True
+    else:
+        # No usable JSON: treat the whole answer as the draft, the
+        # way this function always did, and never as small talk.
+        draft = raw
     # Hidden plumbing tags never belong in a posted comment.
     draft = re.sub(r"\[.*?\]", "", draft).strip()
     if len(draft) >= 2 and draft[0] == draft[-1] and draft[0] in "\"“”":
         draft = draft[1:-1].strip()
-    return draft[:1000].strip()
+    return draft[:1000].strip(), smalltalk
 
 async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                                   author, text, is_self=False, on_demand=False):
     """Self-reply entry point, called by all three comment pollers for
     every NEW comment that passed the safety screen. Drafts Marvin's
     reply, stores the pending record, and posts it to the
-    #reply-approvals channel for Digidad's approval. Best-effort: any failure leaves the comment in the
+    #reply-approvals channel for Digidad's approval — or, under the
+    autonomy package, posts it directly when the author is trusted
+    or the comment is small talk and the platform's autonomy setting
+    is on. Best-effort: any failure leaves the comment in the
     normal !ytcomments / !igcomments queue, exactly as before this
     feature existed.
 
     Returns a short status string the pollers ignore: "queued",
-    "pending" (a draft is already waiting on Digidad), "handled" (a
-    draft for this comment was already posted or skipped),
+    "auto-posted" (autonomy package: a trusted author or small
+    talk, posted without an approval), "pending" (a draft is
+    already waiting on Digidad), "handled" (a draft for this
+    comment was already posted or skipped),
     "draft-failed", "dm-failed:<ChannelError>/<DMError>" (the two
     approval legs' error classes), "self", "off", "no-db" or "error".
     With on_demand=True — the !ytdraft / !igdraft commands — the
@@ -3728,10 +3903,17 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                 platform, comment_id)
         if existing:
             return "pending" if existing["status"] == "pending" else "handled"
-        draft = await asyncio.to_thread(
+        draft, smalltalk = await asyncio.to_thread(
             _self_reply_draft_sync, platform, post_ref, author, text)
         if not draft:
             return "draft-failed"
+        if smalltalk:
+            # Code-side backstops on top of the model's judgment:
+            # a question mark, a link, or a long comment always
+            # needs Digidad's eyes, whatever the model thought.
+            body = text or ""
+            if "?" in body or "http" in body.lower() or len(body) > 200:
+                smalltalk = False
         if platform == "instagram":
             # Sign Marvin's draft before it is stored or shown, so
             # the approval message displays the exact final text,
@@ -3748,6 +3930,31 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                 platform, comment_id, post_ref, post_link, author, text, draft)
         if row_id is None:
             return "handled"
+        if not on_demand:
+            # Autonomy package (Fire Phoenix, 2026-12-03): when the
+            # platform's autonomy setting is on, a trusted author's
+            # comment — or a small-talk one — posts on its own. The
+            # safety screen already ran in the poller BEFORE this
+            # function was called; flagged comments never reach
+            # here. A failed auto-post falls through to the
+            # approval flow below rather than dropping the comment.
+            auto_reason = None
+            if await _get_autonomy_enabled(platform):
+                if await _is_trusted_author(platform, author):
+                    auto_reason = "trusted"
+                elif smalltalk:
+                    auto_reason = "small talk"
+            if auto_reason:
+                posted, _why = await _post_pending_reply(
+                    {"id": row_id, "platform": platform,
+                     "comment_id": comment_id, "author": author},
+                    draft, "auto_posted", auto_reason=auto_reason)
+                if posted:
+                    async with DB_POOL.acquire() as conn:
+                        await conn.execute(
+                            f"UPDATE {meta['table']} SET surfaced = TRUE WHERE comment_id = $1;",
+                            comment_id)
+                    return "auto-posted"
         lines = [
             "✍️ **Marvin drafted a reply — your call, Digidad**",
             f"{meta['emoji']} **{meta['label']}** · {post_ref}",
@@ -3760,7 +3967,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "His draft reply:",
             f"> {draft.replace(chr(10), ' ')}",
             "",
-            "Tap **✅ Post it** to post it, **❌ Skip it** to skip it — or reply here with different words and I'll post those instead.",
+            "Tap **✅ Post it** to post it, **❌ Skip it** to skip it, **🔓 Trust + post** to post it and trust this author from now on — or reply here with different words and I'll post those instead.",
         ]
         dm_message, channel_error_name, dm_error_name = await _send_reply_approval(
             "\n".join(lines)[:2000], view=_self_reply_approval_view(row_id))
@@ -3785,16 +3992,20 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
         print(f"Self-reply queue error: {e}")
         return "error"
 
-async def _post_pending_reply(row, text, new_status):
+async def _post_pending_reply(row, text, new_status, auto_reason=None):
     """Post `text` as the reply for one pending record through the
     platform's own posting path, then mark the record and log the
-    posted reply to #marvin-activity. Returns (True, None) when the
-    reply actually posted, else (False, plain-language reason)."""
+    posted reply to #marvin-activity. With auto_reason set (the
+    autonomy package: "trusted" or "small talk") the activity log
+    line is the 🤖 auto-post form instead. Returns (True, None)
+    when the reply actually posted, else (False, plain-language
+    reason)."""
     platform = row["platform"]
     meta = SELF_REPLY_PLATFORMS[platform]
-    if platform == "instagram" and new_status == "posted":
+    if platform == "instagram" and new_status in ("posted", "auto_posted"):
         # Post-time backstop for Marvin's own drafts (the approve
-        # button posts with new_status "posted"): a pending stored
+        # button and auto-posts post with new_status "posted" /
+        # "auto_posted"): a pending stored
         # before drafts were signed at creation still goes out
         # signed. Replacement words arrive with new_status
         # "replaced" — those are Digidad's exact words and are
@@ -3819,8 +4030,13 @@ async def _post_pending_reply(row, text, new_status):
                 new_status, row["id"])
     except Exception as e:
         print(f"Pending reply status update error: {e}")
-    await log_activity(
-        f"💬 Marvin replied on {meta['label']} to {row['author']}: \"{text}\" · {_now_et()}")
+    if auto_reason:
+        await log_activity(
+            f"🤖 Auto-posted Marvin's reply to {row['author']} on {meta['label']} "
+            f"({auto_reason}): \"{text}\" · {_now_et()}")
+    else:
+        await log_activity(
+            f"💬 Marvin replied on {meta['label']} to {row['author']}: \"{text}\" · {_now_et()}")
     return True, None
 
 async def _confirm_in_dm(channel, approval_message, text_out):
@@ -3854,7 +4070,9 @@ async def _settle_approval_message(approval_message, row_id, outcome_line):
 async def on_interaction(interaction):
     """Digidad settles a pending self-reply by tapping the real
     buttons on its approval message in #reply-approvals: "✅ Post
-    it" posts Marvin's draft, "❌ Skip it" skips it (Fire Phoenix,
+    it" posts Marvin's draft, "❌ Skip it" skips it, and "🔓 Trust
+    + post" posts it and adds the author to the platform's trusted
+    list (Fire Phoenix,
     2026-12-03: actual buttons, not reactions). Each button's
     custom_id carries the pending row's ID and the row lives in
     Postgres, so this client-level listener resolves clicks even
@@ -3868,7 +4086,7 @@ async def on_interaction(interaction):
         if not custom_id.startswith("selfreply:"):
             return
         parts = custom_id.split(":")
-        if len(parts) != 3 or parts[1] not in ("approve", "skip"):
+        if len(parts) != 3 or parts[1] not in ("approve", "skip", "trust"):
             return
         try:
             pending_id = int(parts[2])
@@ -3909,7 +4127,17 @@ async def on_interaction(interaction):
                 f"Skipped ❌ — no reply to {row['author']} on {meta['label']}.")
             return
         posted, reason = await _post_pending_reply(row, row["draft_text"], "posted")
-        if posted:
+        if posted and parts[1] == "trust":
+            await _add_trusted_author(row["platform"], row["author"])
+            display = _trusted_author_display(row["platform"], row["author"])
+            await _settle_approval_message(
+                approval_message, row["id"],
+                f"✅ **Posted** — {display} is now trusted on {meta['label']}")
+            await _confirm_in_dm(
+                channel, approval_message,
+                f"Posted ✅ — live on {meta['label']} under {row['author']}'s comment, "
+                f"and {display} is trusted on {meta['label']} now, so their comments auto-post.")
+        elif posted:
             await _settle_approval_message(approval_message, row["id"], "✅ **Posted**")
             await _confirm_in_dm(
                 channel, approval_message,
@@ -3986,6 +4214,118 @@ async def ytautoreply(ctx, *, setting: str = None):
 async def igautoreply(ctx, *, setting: str = None):
     await _autoreply_toggle(ctx, "instagram", setting)
 
+async def _autonomy_toggle(ctx, platform, setting):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    meta = SELF_REPLY_PLATFORMS[platform]
+    if setting:
+        choice = setting.strip().lower()
+        if choice in ("on", "off"):
+            if not await _set_autonomy_enabled(platform, choice == "on"):
+                await ctx.send(f"🤖 My {meta['label']} autonomy setting is offline — no database connection.")
+                return
+        else:
+            await ctx.send(f"🤖 Usage: `!{meta['autonomy_command']} on|off` — or no argument to see the current state.")
+            return
+    enabled = await _get_autonomy_enabled(platform)
+    if enabled:
+        await ctx.send(
+            f"🤖 {meta['label']} autonomy is **ON** — Marvin auto-posts his replies to "
+            "trusted authors and small-talk comments on his own (the safety screen still "
+            "runs first, and flagged comments still always relay to Digidad, never to "
+            "Marvin); every other draft still waits for Digidad's approval in #reply-approvals.")
+    else:
+        await ctx.send(
+            f"🤖 {meta['label']} autonomy is **OFF** — every draft waits for Digidad's "
+            "approval in #reply-approvals, trusted author or not.")
+
+@bot.command(name="ytautonomy")
+async def ytautonomy(ctx, *, setting: str = None):
+    await _autonomy_toggle(ctx, "youtube", setting)
+
+@bot.command(name="igautonomy")
+async def igautonomy(ctx, *, setting: str = None):
+    await _autonomy_toggle(ctx, "instagram", setting)
+
+@bot.command(name="fbautonomy")
+async def fbautonomy(ctx, *, setting: str = None):
+    await _autonomy_toggle(ctx, "facebook", setting)
+
+@bot.command(name="trustlist")
+async def trustlist(ctx):
+    """Admins: who is on Marvin's trusted-author lists — the
+    authors whose comments auto-post (safety screen still first)
+    while autonomy is on."""
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_self_reply_tables():
+        await ctx.send("🔓 My trusted list is offline — no database connection.")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT platform, author_key, author_display FROM marvin_trusted_authors "
+                "ORDER BY platform, author_display;")
+    except Exception as e:
+        print(f"Trust list error: {e}")
+        await ctx.send("🔓 The trusted list glitched — see the console, Digidad.")
+        return
+    if not rows:
+        await ctx.send("🔓 No trusted authors yet — tap **🔓 Trust + post** on an approval and that author joins the list.")
+        return
+    lines = ["🔓 **Trusted authors** — Marvin auto-posts his replies to these while autonomy is on (the safety screen still runs first):"]
+    for platform in ("youtube", "instagram", "facebook"):
+        names = [r["author_display"] or r["author_key"]
+                 for r in rows if r["platform"] == platform]
+        if names:
+            meta = SELF_REPLY_PLATFORMS[platform]
+            lines.append(f"{meta['emoji']} **{meta['label']}:** {', '.join(names)}")
+    await ctx.send("\n".join(lines)[:2000])
+
+@bot.command(name="untrust")
+async def untrust(ctx, platform: str = None, *, author: str = None):
+    """Admins: take an author off a platform's trusted list —
+    !untrust <platform> <author> (platform: youtube / instagram /
+    facebook, or yt / ig / fb)."""
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    aliases = {
+        "youtube": "youtube", "yt": "youtube",
+        "instagram": "instagram", "ig": "instagram",
+        "facebook": "facebook", "fb": "facebook",
+    }
+    platform_key = aliases.get((platform or "").strip().lower())
+    if platform_key is None or not author:
+        await ctx.send("🔓 Usage: `!untrust <youtube|instagram|facebook> <author>` — see `!trustlist` for who is on the list.")
+        return
+    meta = SELF_REPLY_PLATFORMS[platform_key]
+    if not await _ensure_self_reply_tables():
+        await ctx.send("🔓 My trusted list is offline — no database connection.")
+        return
+    key = _trusted_author_key(platform_key, author)
+    try:
+        async with DB_POOL.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM marvin_trusted_authors WHERE platform = $1 AND author_key = $2;",
+                platform_key, key)
+    except Exception as e:
+        print(f"Untrust error: {e}")
+        await ctx.send("🔓 The untrust glitched — see the console, Digidad.")
+        return
+    removed = 0
+    try:
+        removed = int(str(result).split()[-1])
+    except (ValueError, IndexError):
+        removed = 0
+    display = _trusted_author_display(platform_key, author)
+    if removed:
+        await ctx.send(
+            f"🔓 Removed **{display}** from the trusted list on {meta['label']} — "
+            "their comments go back to waiting for Digidad's approval.")
+    else:
+        await ctx.send(f"🔓 {display} wasn't on the trusted list for {meta['label']}.")
+
+
 async def _heal_pending_approval(platform, comment_id):
     """Re-attach the real Post it / Skip it buttons to a pending
     reply whose approval message predates the buttons build (Fire
@@ -4037,7 +4377,7 @@ async def _heal_pending_approval(platform, comment_id):
         "His draft reply:",
         f"> {(row['draft_text'] or '').replace(chr(10), ' ')}",
         "",
-        "Tap **✅ Post it** to post it, **❌ Skip it** to skip it — or reply here with different words and I'll post those instead.",
+        "Tap **✅ Post it** to post it, **❌ Skip it** to skip it, **🔓 Trust + post** to post it and trust this author from now on — or reply here with different words and I'll post those instead.",
     ]
     try:
         message, channel_error_name, dm_error_name = await _send_reply_approval(
