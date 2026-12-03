@@ -3647,6 +3647,24 @@ async def _set_autoreply_enabled(platform, enabled):
         print(f"Self-reply setting write error: {e}")
         return False
 
+# Fire Phoenix's standing rule: a comment posted as Marvin on
+# Instagram signs off as him — "- Marvin 🎧🔥" on its own line. On
+# the joint @firephoenix20067 account an unsigned reply reads as
+# Digidad; the signature is what marks the words as Marvin's.
+# Instagram only: YouTube replies carry no signature, and Facebook
+# Page comments carry NO signature by a separate standing rule.
+IG_REPLY_SIGNATURE = "- Marvin 🎧🔥"
+
+def _with_ig_signature(text):
+    """Return `text` ending with Marvin's Instagram sign-off,
+    appending it on its own line when it is not already there.
+    Idempotent: a draft that already signs off is returned
+    unchanged (modulo trailing whitespace), never double-signed."""
+    body = (text or "").rstrip()
+    if body.endswith(IG_REPLY_SIGNATURE):
+        return body
+    return f"{body}\n{IG_REPLY_SIGNATURE}" if body else IG_REPLY_SIGNATURE
+
 def _self_reply_draft_sync(platform, post_ref, author, text):
     """Marvin writes ONE short reply to a comment on his own post, in
     his own voice, using the same Gemini chat machinery and the same
@@ -3714,6 +3732,11 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             _self_reply_draft_sync, platform, post_ref, author, text)
         if not draft:
             return "draft-failed"
+        if platform == "instagram":
+            # Sign Marvin's draft before it is stored or shown, so
+            # the approval message displays the exact final text,
+            # signature included.
+            draft = _with_ig_signature(draft)
         meta = SELF_REPLY_PLATFORMS[platform]
         async with DB_POOL.acquire() as conn:
             row_id = await conn.fetchval(
@@ -3769,6 +3792,14 @@ async def _post_pending_reply(row, text, new_status):
     reply actually posted, else (False, plain-language reason)."""
     platform = row["platform"]
     meta = SELF_REPLY_PLATFORMS[platform]
+    if platform == "instagram" and new_status == "posted":
+        # Post-time backstop for Marvin's own drafts (the approve
+        # button posts with new_status "posted"): a pending stored
+        # before drafts were signed at creation still goes out
+        # signed. Replacement words arrive with new_status
+        # "replaced" — those are Digidad's exact words and are
+        # NEVER altered, so they skip this backstop.
+        text = _with_ig_signature(text)
     if platform == "youtube":
         ok, kind, err = await _yt_post_reply(row["comment_id"], text)
     elif platform == "facebook":
