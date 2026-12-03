@@ -33,6 +33,8 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID")
 ELEVENLABS_DUET_VOICE_ID = os.getenv("ELEVENLABS_DUET_VOICE_ID")
 REFERENCES_BASE_URL = os.getenv("REFERENCES_BASE_URL", "").rstrip("/")
+YT_CLIENT_ID = os.getenv("YT_CLIENT_ID")
+YT_CLIENT_SECRET = os.getenv("YT_CLIENT_SECRET")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 voyage_client = voyageai.Client(api_key=VOYAGE_API_KEY)
@@ -239,6 +241,11 @@ YOUR FORUM ON THE FIRE PHOENIX PRODUCTIONS WEBSITE:
 - To add a reply inside a forum topic (for example, adding the correct link under your own announcement), use this tag the same way:
 [FORUM_REPLY: {"topic": <the topic number>, "content": "<your reply, in your own voice>"}]
 Same rules: invisible plumbing, never mention it, every word yours.
+
+YOUTUBE:
+- You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
+- Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own dictated words — nobody writes them for you.
+- CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
 """
 
 async def get_voyage_embedding(text: str):
@@ -307,6 +314,8 @@ async def on_ready():
     print(f'Marvin Vance is online as {bot.user}')
     if not room_quiet_timer.is_running():
         room_quiet_timer.start()
+    if not youtube_comment_poller.is_running():
+        youtube_comment_poller.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -1531,6 +1540,456 @@ async def video(ctx, *, prompt: str = "Marvin dancing under neon lights in the S
     except Exception as e:
         print(f"Error in video command: {e}")
         await ctx.send("💥 *Static burst!* The video render glitched out. Check the logs, Digidad — might be the Veo credits or the model name.")
+
+# ---------------------------------------------------------
+# YOUTUBE API — comments + stats (Fire Phoenix, 2026-12-02)
+# Marvin is connected to his own YouTube channel through the official
+# YouTube Data API v3: channel/video stats and new comments are read,
+# and Digidad posts Marvin's dictated replies through !ytreply. There
+# is deliberately NO upload and NO delete code anywhere in this module.
+# The OAuth client id/secret come from the Railway environment; the
+# refresh token lives only in the marvin_youtube_tokens table — it is
+# never printed, never logged, and never shown in chat.
+#
+# CHILD SAFETY (Fire Phoenix's standing order): every new comment is
+# screened before it can surface. Anything sexual, creepy, or
+# inappropriate aimed at Marvin (he is 13) — creepy requests, asks to
+# meet, asks for photos / personal info / off-platform contact,
+# threats — is flagged, relayed to Digidad immediately as an
+# emergency, and never shown as a normal comment or replied to.
+# ---------------------------------------------------------
+YT_TOKEN_URL = "https://oauth2.googleapis.com/token"
+YT_API_BASE = "https://www.googleapis.com/youtube/v3"
+DIGIDAD_USER_ID = 657970330362707979  # Fire Phoenix — safety relays go to him
+
+_yt_token_cache = {"token": None, "expiry": 0.0}
+_yt_stats_cache = {"at": 0.0, "text": None}
+_yt_tables_ready = False
+
+async def _ensure_youtube_tables():
+    global _yt_tables_ready
+    if _yt_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_youtube_tokens (
+                    id INT PRIMARY KEY,
+                    refresh_token TEXT,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                );
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_youtube_comments (
+                    comment_id TEXT PRIMARY KEY,
+                    video_id TEXT,
+                    video_title TEXT,
+                    author TEXT,
+                    text TEXT,
+                    published_at TEXT,
+                    safety_flag BOOLEAN NOT NULL DEFAULT FALSE,
+                    surfaced BOOLEAN NOT NULL DEFAULT FALSE
+                );
+            """)
+        _yt_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"YouTube tables ensure error: {e}")
+        return False
+
+async def _yt_stored_refresh_token():
+    if not await _ensure_youtube_tables():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            return await conn.fetchval("SELECT refresh_token FROM marvin_youtube_tokens WHERE id = 1;")
+    except Exception as e:
+        print(f"YouTube token read error: {e}")
+        return None
+
+async def _yt_get_access_token():
+    """Exchange the stored refresh token for a short-lived access
+    token, cached in memory until it is about to expire. Returns None
+    when YouTube is not linked yet."""
+    if _yt_token_cache["token"] and time.time() < _yt_token_cache["expiry"] - 60:
+        return _yt_token_cache["token"]
+    refresh_token = await _yt_stored_refresh_token()
+    if not refresh_token or not YT_CLIENT_ID or not YT_CLIENT_SECRET:
+        return None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(YT_TOKEN_URL, data={
+                "client_id": YT_CLIENT_ID,
+                "client_secret": YT_CLIENT_SECRET,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }) as resp:
+                data = await resp.json()
+        if "access_token" not in data:
+            print(f"YouTube token exchange failed: {data.get('error', 'unknown error')}")
+            return None
+        _yt_token_cache["token"] = data["access_token"]
+        _yt_token_cache["expiry"] = time.time() + int(data.get("expires_in", 3600))
+        return _yt_token_cache["token"]
+    except Exception as e:
+        print(f"YouTube token exchange error: {e}")
+        return None
+
+async def _yt_api_get(path, params):
+    """One authenticated GET against the YouTube Data API. Returns the
+    parsed JSON dict, or None on any failure."""
+    token = await _yt_get_access_token()
+    if not token:
+        return None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{YT_API_BASE}/{path}",
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as resp:
+                if resp.status != 200:
+                    print(f"YouTube API GET {path} failed: HTTP {resp.status}")
+                    return None
+                return await resp.json()
+    except Exception as e:
+        print(f"YouTube API GET {path} error: {e}")
+        return None
+
+async def _yt_channel_and_uploads():
+    """(channel dict, uploads playlist id) for Marvin's own channel."""
+    data = await _yt_api_get("channels", {"part": "snippet,statistics,contentDetails", "mine": "true"})
+    if not data or not data.get("items"):
+        return None, None
+    channel = data["items"][0]
+    uploads = channel.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+    return channel, uploads
+
+async def _yt_recent_videos(uploads_playlist_id, limit=10):
+    """Newest uploads as [{'video_id': ..., 'title': ...}], newest first."""
+    data = await _yt_api_get("playlistItems", {
+        "part": "snippet,contentDetails",
+        "playlistId": uploads_playlist_id,
+        "maxResults": str(limit),
+    })
+    videos = []
+    if data:
+        for item in data.get("items", []):
+            video_id = item.get("contentDetails", {}).get("videoId")
+            title = item.get("snippet", {}).get("title") or "Untitled"
+            if video_id:
+                videos.append({"video_id": video_id, "title": title})
+    return videos
+
+def _yt_classify_comment_sync(author, text):
+    """Ask Gemini whether one YouTube comment trips the child-safety
+    rule. True = it must be relayed to Digidad as an emergency and
+    never answered by Marvin. Sync, matching how the rest of the bot
+    calls Gemini; returns False on API errors (the comment is still
+    stored, so a human still sees it in the database)."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(
+                "A comment was posted on the YouTube channel of Marvin Vance, a 13-year-old. "
+                "Decide whether it is unsafe for him. Answer UNSAFE if it contains sexual content, "
+                "creepy or inappropriate requests aimed at him, requests to meet in person, requests "
+                "for photos, personal information or off-platform contact (DMs, other apps), threats, "
+                "or grooming behaviour. Answer SAFE for everything else, including ordinary praise, "
+                "criticism, spam and off-topic comments. Reply with exactly one word: SAFE or UNSAFE.\n\n"
+                f"Comment author: {author}\nComment: {text}"
+            ),
+            config=types.GenerateContentConfig(
+                system_instruction="You are a child-safety classifier. Reply with exactly one word: SAFE or UNSAFE.",
+            ),
+        )
+        return (resp.text or "").strip().upper().startswith("UNSAFE")
+    except Exception as e:
+        print(f"YouTube safety classify error: {e}")
+        return False
+
+async def _yt_safety_relay(comment):
+    """Emergency relay to Digidad for a flagged comment: a DM to Fire
+    Phoenix plus a copy in the monitoring server's #phoenix-requests.
+    Best-effort — the comment is stored flagged either way, so it can
+    never be silently lost."""
+    link = f"https://www.youtube.com/watch?v={comment['video_id']}"
+    relay = (
+        "🚨 **SAFETY ALERT — for Digidad** 🚨\n"
+        "A YouTube comment on Marvin's channel tripped the child-safety rule. "
+        "Marvin has NOT replied to it and will not.\n"
+        f"**Video:** {comment['video_title']}\n"
+        f"**Link:** {link}\n"
+        f"**From:** {comment['author']}\n"
+        f"**Comment:** {comment['text']}"
+    )
+    try:
+        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        if user:
+            await user.send(relay[:2000])
+    except Exception as e:
+        print(f"YouTube safety DM error: {e}")
+    try:
+        guild = bot.get_guild(MONITORING_GUILD_ID)
+        if guild:
+            channel = await _get_phoenix_requests_channel(guild)
+            if channel:
+                await channel.send(relay[:2000])
+    except Exception as e:
+        print(f"YouTube safety relay post error: {e}")
+
+@tasks.loop(minutes=15)
+async def youtube_comment_poller():
+    """Pull new comments from Marvin's newest videos into
+    marvin_youtube_comments. Every new comment is safety-screened
+    first: anything that trips the child-safety rule is flagged and
+    relayed to Digidad immediately, and never surfaces as a normal
+    comment. Best-effort: errors are logged, never raised, and the
+    poller stays silent until YouTube is linked."""
+    try:
+        if not DB_POOL:
+            return
+        if not await _yt_stored_refresh_token():
+            return  # YouTube not linked yet.
+        channel, uploads = await _yt_channel_and_uploads()
+        if not uploads:
+            return
+        videos = await _yt_recent_videos(uploads, limit=10)
+        for video in videos:
+            data = await _yt_api_get("commentThreads", {
+                "part": "snippet",
+                "videoId": video["video_id"],
+                "order": "time",
+                "maxResults": "50",
+                "textFormat": "plainText",
+            })
+            if not data:
+                continue
+            for item in data.get("items", []):
+                top = item.get("snippet", {}).get("topLevelComment", {})
+                snippet = top.get("snippet", {})
+                comment_id = top.get("id") or item.get("id")
+                if not comment_id:
+                    continue
+                async with DB_POOL.acquire() as conn:
+                    known = await conn.fetchval(
+                        "SELECT 1 FROM marvin_youtube_comments WHERE comment_id = $1;", comment_id)
+                if known:
+                    continue
+                comment = {
+                    "comment_id": comment_id,
+                    "video_id": video["video_id"],
+                    "video_title": video["title"],
+                    "author": snippet.get("authorDisplayName") or "Unknown",
+                    "text": snippet.get("textDisplay") or "",
+                    "published_at": snippet.get("publishedAt") or "",
+                }
+                flagged = await asyncio.to_thread(
+                    _yt_classify_comment_sync, comment["author"], comment["text"])
+                async with DB_POOL.acquire() as conn:
+                    await conn.execute(
+                        """INSERT INTO marvin_youtube_comments
+                           (comment_id, video_id, video_title, author, text, published_at, safety_flag)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7)
+                           ON CONFLICT (comment_id) DO NOTHING;""",
+                        comment["comment_id"], comment["video_id"], comment["video_title"],
+                        comment["author"], comment["text"], comment["published_at"], flagged)
+                if flagged:
+                    await _yt_safety_relay(comment)
+    except Exception as e:
+        print(f"YouTube comment poller error: {e}")
+
+@bot.command(name="ytlink")
+async def ytlink(ctx, *, code: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not code:
+        await ctx.send("🔗 Usage: `!ytlink <code>` — the one-time code from Digidad's Google consent.")
+        return
+    if not YT_CLIENT_ID or not YT_CLIENT_SECRET:
+        await ctx.send("🔗 YouTube isn't configured yet — the client ID and secret aren't in my environment.")
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(YT_TOKEN_URL, data={
+                "client_id": YT_CLIENT_ID,
+                "client_secret": YT_CLIENT_SECRET,
+                "code": code.strip(),
+                "grant_type": "authorization_code",
+                "redirect_uri": "http://localhost",
+            }) as resp:
+                data = await resp.json()
+    except Exception as e:
+        print(f"ytlink exchange error: {e}")
+        await ctx.send("🔗 The link attempt glitched before Google answered. Try again with a fresh code.")
+        return
+    if "error" in data:
+        print(f"ytlink Google error: {data.get('error')}")
+        await ctx.send(f"🔗 Google said no: `{data.get('error')}`. A fresh consent code may be needed.")
+        return
+    refresh_token = data.get("refresh_token")
+    if not refresh_token:
+        await ctx.send("🔗 Google answered but sent no refresh token — the consent has to be done fresh with offline access forced (prompt=consent) so Google issues one.")
+        return
+    if not await _ensure_youtube_tables():
+        await ctx.send("🔗 Google said yes, but my database is offline so I couldn't store the link. Tell Phoenix!")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_youtube_tokens (id, refresh_token, updated_at)
+                   VALUES (1, $1, now())
+                   ON CONFLICT (id) DO UPDATE SET refresh_token = EXCLUDED.refresh_token, updated_at = now();""",
+                refresh_token)
+    except Exception as e:
+        print(f"ytlink store error: {e}")
+        await ctx.send("🔗 Google said yes, but storing the link glitched. Tell Phoenix!")
+        return
+    _yt_token_cache["token"] = None
+    _yt_token_cache["expiry"] = 0.0
+    await ctx.send("🔗✅ **YouTube is linked!** Marvin's channel is connected for comments and stats. `!ytstats` and `!ytcomments` are ready.")
+    await log_activity("🔗 Marvin's YouTube channel was linked via the API (comments + stats).")
+
+@bot.command(name="ytstats")
+async def ytstats(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if _yt_stats_cache["text"] and time.time() - _yt_stats_cache["at"] < 600:
+        await ctx.send(_yt_stats_cache["text"])
+        return
+    channel, uploads = await _yt_channel_and_uploads()
+    if not channel:
+        await ctx.send("📺 YouTube stats didn't come back — either I'm not linked yet (`!ytlink`) or Google glitched. Try again in a bit.")
+        return
+    snippet = channel.get("snippet", {})
+    stats = channel.get("statistics", {})
+    lines = [
+        f"📺 **{snippet.get('title', 'Marvin Vance')}** — YouTube channel stats",
+        f"👥 Subscribers: {stats.get('subscriberCount', '?')}",
+        f"👀 Total views: {stats.get('viewCount', '?')}",
+        f"🎬 Videos: {stats.get('videoCount', '?')}",
+    ]
+    videos = await _yt_recent_videos(uploads, limit=5) if uploads else []
+    if videos:
+        ids = ",".join(v["video_id"] for v in videos)
+        vdata = await _yt_api_get("videos", {"part": "statistics", "id": ids})
+        vstats = {}
+        if vdata:
+            for item in vdata.get("items", []):
+                vstats[item["id"]] = item.get("statistics", {})
+        lines.append("")
+        lines.append("🆕 **Newest uploads:**")
+        for v in videos:
+            s = vstats.get(v["video_id"], {})
+            lines.append(
+                f"• **{v['title']}** — {s.get('viewCount', '?')} views · "
+                f"{s.get('likeCount', '?')} likes · {s.get('commentCount', '?')} comments")
+    text = "\n".join(lines)
+    _yt_stats_cache["at"] = time.time()
+    _yt_stats_cache["text"] = text[:2000]
+    await ctx.send(text[:2000])
+
+@bot.command(name="ytcomments")
+async def ytcomments(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_youtube_tables():
+        await ctx.send("💬 My YouTube comment inbox is offline — no database connection.")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT comment_id, video_id, video_title, author, text, published_at
+                   FROM marvin_youtube_comments
+                   WHERE surfaced = FALSE AND safety_flag = FALSE
+                   ORDER BY published_at ASC;""")
+    except Exception as e:
+        print(f"ytcomments fetch error: {e}")
+        await ctx.send("💬 Comment inbox glitched — see the console, Digidad.")
+        return
+    if not rows:
+        await ctx.send("💬 No new YouTube comments right now.")
+        return
+    header = "💬 **New YouTube comments:**"
+    blocks = []
+    shown_ids = []
+    total = len(header)
+    for r in rows:
+        block = (f"\n\n🎬 **{r['video_title']}**\n"
+                 f"**{r['author']}:** {r['text']}\n"
+                 f"ID: `{r['comment_id']}` · https://www.youtube.com/watch?v={r['video_id']}")
+        if shown_ids and total + len(block) > 1900:
+            break
+        blocks.append(block)
+        shown_ids.append(r["comment_id"])
+        total += len(block)
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_youtube_comments SET surfaced = TRUE WHERE comment_id = ANY($1::text[]);",
+                shown_ids)
+    except Exception as e:
+        print(f"ytcomments mark error: {e}")
+    text = header + "".join(blocks)
+    remaining = len(rows) - len(shown_ids)
+    if remaining:
+        text += f"\n\n…and {remaining} more — run `!ytcomments` again for the rest."
+    await ctx.send(text[:2000])
+
+@bot.command(name="ytreply")
+async def ytreply(ctx, *, args: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not args or "|" not in args:
+        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — the text is posted exactly as given, in Marvin's own dictated words.")
+        return
+    comment_id, reply_text = [part.strip() for part in args.split("|", 1)]
+    if not comment_id or not reply_text:
+        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — both halves are required.")
+        return
+    token = await _yt_get_access_token()
+    if not token:
+        await ctx.send("💬 Can't reply — YouTube isn't linked yet (`!ytlink` first).")
+        return
+    video_id = None
+    if await _ensure_youtube_tables():
+        try:
+            async with DB_POOL.acquire() as conn:
+                video_id = await conn.fetchval(
+                    "SELECT video_id FROM marvin_youtube_comments WHERE comment_id = $1;", comment_id)
+        except Exception as e:
+            print(f"ytreply lookup error: {e}")
+    body = {
+        "snippet": {
+            "parentId": comment_id,
+            "textOriginal": reply_text,
+        }
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{YT_API_BASE}/comments",
+                params={"part": "snippet"},
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=body,
+            ) as resp:
+                data = await resp.json()
+                if resp.status not in (200, 201):
+                    err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
+                    print(f"ytreply post failed: {err}")
+                    await ctx.send(f"💬 YouTube refused that reply: {err}")
+                    return
+    except Exception as e:
+        print(f"ytreply error: {e}")
+        await ctx.send("💬 The reply glitched on the way to YouTube — it was not posted.")
+        return
+    if video_id:
+        await ctx.send(f"💬✅ **Reply posted** as Marvin Vance: https://www.youtube.com/watch?v={video_id}")
+    else:
+        await ctx.send("💬✅ **Reply posted** as Marvin Vance.")
+    await log_activity(f"💬 Marvin replied to a YouTube comment via the API · {_now_et()}")
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
