@@ -5,6 +5,7 @@ import re
 import json
 import asyncio
 import time
+import traceback
 import uuid
 import hashlib
 import hmac
@@ -1593,6 +1594,23 @@ YT_TOKEN_URL = "https://oauth2.googleapis.com/token"
 YT_API_BASE = "https://www.googleapis.com/youtube/v3"
 DIGIDAD_USER_ID = 657970330362707979  # Fire Phoenix — safety relays go to him
 
+async def _get_digidad_user():
+    """Resolve Digidad's Discord user for a DM: the bot's cache
+    first, a fresh API fetch second — the pattern the older DM
+    flows in this bot (PHOENIX_REQUEST delivery, website owner
+    codes) already use. Returns None only when both miss; a failed
+    fetch logs its full traceback so a dead DM is diagnosable from
+    the Railway log instead of failing silently."""
+    user = bot.get_user(DIGIDAD_USER_ID)
+    if user is not None:
+        return user
+    try:
+        return await bot.fetch_user(DIGIDAD_USER_ID)
+    except Exception:
+        print("Digidad user resolution error:")
+        traceback.print_exc()
+        return None
+
 _yt_token_cache = {"token": None, "expiry": 0.0}
 _yt_stats_cache = {"at": 0.0, "text": None}
 _yt_tables_ready = False
@@ -1757,11 +1775,12 @@ async def _yt_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        user = await _get_digidad_user()
         if user:
             await user.send(relay[:2000])
-    except Exception as e:
-        print(f"YouTube safety DM error: {e}")
+    except Exception:
+        print("YouTube safety DM error:")
+        traceback.print_exc()
     try:
         guild = bot.get_guild(MONITORING_GUILD_ID)
         if guild:
@@ -2257,11 +2276,12 @@ async def _ig_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        user = await _get_digidad_user()
         if user:
             await user.send(relay[:2000])
-    except Exception as e:
-        print(f"Instagram safety DM error: {e}")
+    except Exception:
+        print("Instagram safety DM error:")
+        traceback.print_exc()
     try:
         guild = bot.get_guild(MONITORING_GUILD_ID)
         if guild:
@@ -2795,11 +2815,12 @@ async def _fb_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        user = await _get_digidad_user()
         if user:
             await user.send(relay[:2000])
-    except Exception as e:
-        print(f"Facebook safety DM error: {e}")
+    except Exception:
+        print("Facebook safety DM error:")
+        traceback.print_exc()
     try:
         guild = bot.get_guild(MONITORING_GUILD_ID)
         if guild:
@@ -3347,7 +3368,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
     Returns a short status string the pollers ignore: "queued",
     "pending" (a draft is already waiting on Digidad), "handled" (a
     draft for this comment was already posted or skipped),
-    "draft-failed", "dm-failed", "self", "off", "no-db" or "error".
+    "draft-failed", "dm-failed:<ErrorClass>", "self", "off", "no-db" or "error".
     With on_demand=True — the !ytdraft / !igdraft commands — the
     self-author exclusion and the autoreply toggle are deliberately
     skipped (an admin asking for a draft by hand is a deliberate
@@ -3394,12 +3415,18 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "",
             "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
         ]
-        try:
-            user = await bot.fetch_user(DIGIDAD_USER_ID)
-            dm_message = await user.send("\n".join(lines)[:2000]) if user else None
-        except Exception as e:
-            print(f"Self-reply approval DM error: {e}")
-            dm_message = None
+        dm_message = None
+        dm_error_name = None
+        user = await _get_digidad_user()
+        if user is None:
+            dm_error_name = "UserUnresolved"
+        else:
+            try:
+                dm_message = await user.send("\n".join(lines)[:2000])
+            except Exception as e:
+                print("Self-reply approval DM error:")
+                traceback.print_exc()
+                dm_error_name = type(e).__name__
         if dm_message is None:
             # No approval path — undo the pending record so the
             # comment falls back to the normal queue instead of
@@ -3407,7 +3434,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             async with DB_POOL.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM marvin_pending_replies WHERE id = $1;", row_id)
-            return "dm-failed"
+            return f"dm-failed:{dm_error_name}" if dm_error_name else "dm-failed"
         async with DB_POOL.acquire() as conn:
             await conn.execute(
                 "UPDATE marvin_pending_replies SET dm_message_id = $1 WHERE id = $2;",
@@ -3419,7 +3446,12 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             try:
                 await dm_message.add_reaction(emoji)
             except Exception:
-                pass
+                # A missing reaction never undoes a delivered
+                # approval DM — the pending record already stands
+                # and Digidad can still answer with words instead.
+                # Log it so the failure is visible, not silent.
+                print(f"Self-reply approval DM reaction error ({emoji}):")
+                traceback.print_exc()
         return "queued"
     except Exception as e:
         print(f"Self-reply queue error: {e}")
@@ -3646,8 +3678,10 @@ async def _draft_stored_comment(ctx, platform, comment_id):
         await ctx.send("✍️ Marvin already handled that comment — its draft was posted or skipped, so no new draft was made.")
     elif status == "draft-failed":
         await ctx.send("✍️ Marvin couldn't draft a reply just now — nothing was stored. Try again in a bit.")
-    elif status == "dm-failed":
-        await ctx.send("✍️ The draft was written but the approval DM didn't go through — nothing was stored, so the comment stays in the normal queue.")
+    elif status.startswith("dm-failed"):
+        detail = status.split(":", 1)[1] if ":" in status else ""
+        note = f" (Discord error: {detail})" if detail else ""
+        await ctx.send(f"✍️ The draft was written but the approval DM didn't go through{note} — nothing was stored, so the comment stays in the normal queue.")
     else:
         await ctx.send("✍️ That draft didn't happen — the self-reply plumbing glitched. Nothing was stored.")
 
