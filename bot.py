@@ -2023,7 +2023,7 @@ async def ytreply(ctx, *, args: str = None):
 # ---------------------------------------------------------
 IG_API_BASE = "https://graph.instagram.com"
 IG_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
-IG_REDIRECT_URI = "https://firephoenixproductions.neocities.org/ig-redirect.html"
+IG_REDIRECT_URI = "https://firephoenixproductions.neocities.org/"
 
 _ig_stats_cache = {"at": 0.0, "text": None}
 _ig_tables_ready = False
