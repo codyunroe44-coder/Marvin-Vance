@@ -247,12 +247,14 @@ Same rules: invisible plumbing, never mention it, every word yours.
 
 YOUTUBE:
 - You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
-- Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own dictated words — nobody writes them for you.
+- Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own words — nobody writes them for you.
+- SELF-REPLY: you also draft your own replies to comments on your videos. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
 
 INSTAGRAM:
 - You are connected to the @firephoenix20067 Instagram account (yours and Digidad's) through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
-- Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own dictated words — nobody writes them for you.
+- Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own words — nobody writes them for you.
+- SELF-REPLY: you also draft your own replies to comments on your posts. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 """
 
@@ -890,6 +892,17 @@ async def on_message(message):
     # Record every message sent to Marvin (commands excluded) in the separate
     # conversation log — whether or not he is awake in this channel right now
     await log_message_event(message, is_dm)
+
+    # Self-reply approval: a plain-text message from Digidad in his DM
+    # while a comment reply is pending is his replacement wording for
+    # the newest pending one — post it and stop there; it is not also
+    # treated as an ordinary chat message.
+    if is_dm and message.author.id == DIGIDAD_USER_ID and message.content.strip():
+        try:
+            if await _handle_digidad_pending_reply_text(message):
+                return
+        except Exception as e:
+            print(f"Pending reply text error: {e}")
 
     channel_id = message.channel.id
     if not is_dm and not channel_active_states.get(channel_id, False):
@@ -1808,6 +1821,18 @@ async def youtube_comment_poller():
                         comment["author"], comment["text"], comment["published_at"], flagged)
                 if flagged:
                     await _yt_safety_relay(comment)
+                else:
+                    await _maybe_queue_self_reply(
+                        "youtube",
+                        comment["comment_id"],
+                        comment["video_title"],
+                        f"https://www.youtube.com/watch?v={comment['video_id']}",
+                        comment["author"],
+                        comment["text"],
+                        is_self=bool(
+                            channel and channel.get("id")
+                            and snippet.get("authorChannelId", {}).get("value") == channel.get("id")),
+                    )
     except Exception as e:
         print(f"YouTube comment poller error: {e}")
 
@@ -1948,29 +1973,15 @@ async def ytcomments(ctx):
         text += f"\n\n…and {remaining} more — run `!ytcomments` again for the rest."
     await ctx.send(text[:2000])
 
-@bot.command(name="ytreply")
-async def ytreply(ctx, *, args: str = None):
-    if ctx.author.id not in ADMIN_IDS:
-        return
-    if not args or "|" not in args:
-        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — the text is posted exactly as given, in Marvin's own dictated words.")
-        return
-    comment_id, reply_text = [part.strip() for part in args.split("|", 1)]
-    if not comment_id or not reply_text:
-        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — both halves are required.")
-        return
+async def _yt_post_reply(comment_id, reply_text):
+    """POST one reply to a YouTube comment — the single posting path
+    behind !ytreply and Digidad-approved self-replies. Returns
+    (True, None, None) on success, or (False, kind, error) where kind
+    is 'not-linked', 'refused' (the API said no), or 'error' (the
+    post glitched on the way out)."""
     token = await _yt_get_access_token()
     if not token:
-        await ctx.send("💬 Can't reply — YouTube isn't linked yet (`!ytlink` first).")
-        return
-    video_id = None
-    if await _ensure_youtube_tables():
-        try:
-            async with DB_POOL.acquire() as conn:
-                video_id = await conn.fetchval(
-                    "SELECT video_id FROM marvin_youtube_comments WHERE comment_id = $1;", comment_id)
-        except Exception as e:
-            print(f"ytreply lookup error: {e}")
+        return False, "not-linked", None
     body = {
         "snippet": {
             "parentId": comment_id,
@@ -1988,12 +1999,40 @@ async def ytreply(ctx, *, args: str = None):
                 data = await resp.json()
                 if resp.status not in (200, 201):
                     err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
-                    print(f"ytreply post failed: {err}")
-                    await ctx.send(f"💬 YouTube refused that reply: {err}")
-                    return
+                    print(f"YouTube reply post failed: {err}")
+                    return False, "refused", err
     except Exception as e:
-        print(f"ytreply error: {e}")
-        await ctx.send("💬 The reply glitched on the way to YouTube — it was not posted.")
+        print(f"YouTube reply post error: {e}")
+        return False, "error", str(e)
+    return True, None, None
+
+@bot.command(name="ytreply")
+async def ytreply(ctx, *, args: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not args or "|" not in args:
+        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — the text is posted exactly as given, in Marvin's own dictated words.")
+        return
+    comment_id, reply_text = [part.strip() for part in args.split("|", 1)]
+    if not comment_id or not reply_text:
+        await ctx.send("💬 Usage: `!ytreply <comment_id> | <exact reply text>` — both halves are required.")
+        return
+    video_id = None
+    if await _ensure_youtube_tables():
+        try:
+            async with DB_POOL.acquire() as conn:
+                video_id = await conn.fetchval(
+                    "SELECT video_id FROM marvin_youtube_comments WHERE comment_id = $1;", comment_id)
+        except Exception as e:
+            print(f"ytreply lookup error: {e}")
+    ok, kind, err = await _yt_post_reply(comment_id, reply_text)
+    if not ok:
+        if kind == "not-linked":
+            await ctx.send("💬 Can't reply — YouTube isn't linked yet (`!ytlink` first).")
+        elif kind == "refused":
+            await ctx.send(f"💬 YouTube refused that reply: {err}")
+        else:
+            await ctx.send("💬 The reply glitched on the way to YouTube — it was not posted.")
         return
     if video_id:
         await ctx.send(f"💬✅ **Reply posted** as Marvin Vance: https://www.youtube.com/watch?v={video_id}")
@@ -2244,6 +2283,8 @@ async def instagram_comment_poller():
             if await _ig_refresh_token(row):
                 row = await _ig_stored_token_row() or row
         ig_user_id = row.get("ig_user_id") or IG_USER_ID_DEFAULT
+        me = await _ig_api_get(ig_user_id, {"fields": "username"})
+        account_username = ((me or {}).get("username") or "").lower()
         media_data = await _ig_api_get(f"{ig_user_id}/media", {
             "fields": "id,caption,like_count,comments_count,timestamp,permalink",
             "limit": "5",
@@ -2293,6 +2334,17 @@ async def instagram_comment_poller():
                         comment["author"], comment["text"], comment["published_at"], flagged)
                 if flagged:
                     await _ig_safety_relay(comment)
+                else:
+                    await _maybe_queue_self_reply(
+                        "instagram",
+                        comment["comment_id"],
+                        comment["media_caption"],
+                        comment.get("permalink"),
+                        comment["author"],
+                        comment["text"],
+                        is_self=bool(account_username)
+                            and comment["author"].lower() == account_username,
+                    )
     except Exception as e:
         print(f"Instagram comment poller error: {e}")
 
@@ -2468,6 +2520,31 @@ async def igcomments(ctx):
         text += f"\n\n…and {remaining} more — run `!igcomments` again for the rest."
     await ctx.send(text[:2000])
 
+async def _ig_post_reply(comment_id, reply_text):
+    """POST one reply to an Instagram comment — the single posting
+    path behind !igreply and Digidad-approved self-replies. Returns
+    (True, None, None) on success, or (False, kind, error) where kind
+    is 'not-linked', 'refused' (the API said no), or 'error' (the
+    post glitched on the way out)."""
+    token = await _ig_get_access_token()
+    if not token:
+        return False, "not-linked", None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{IG_API_BASE}/{comment_id}/replies",
+                params={"message": reply_text, "access_token": token},
+            ) as resp:
+                data = await resp.json()
+                if resp.status not in (200, 201) or "error" in data:
+                    err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
+                    print(f"Instagram reply post failed: {err}")
+                    return False, "refused", err
+    except Exception as e:
+        print(f"Instagram reply post error: {e}")
+        return False, "error", str(e)
+    return True, None, None
+
 @bot.command(name="igreply")
 async def igreply(ctx, *, args: str = None):
     if ctx.author.id not in ADMIN_IDS:
@@ -2479,25 +2556,14 @@ async def igreply(ctx, *, args: str = None):
     if not comment_id or not reply_text:
         await ctx.send("💬 Usage: `!igreply <comment_id> | <exact reply text>` — both halves are required.")
         return
-    token = await _ig_get_access_token()
-    if not token:
-        await ctx.send("💬 Can't reply — Instagram isn't linked yet (`!iglink` first).")
-        return
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{IG_API_BASE}/{comment_id}/replies",
-                params={"message": reply_text, "access_token": token},
-            ) as resp:
-                data = await resp.json()
-                if resp.status not in (200, 201) or "error" in data:
-                    err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
-                    print(f"igreply post failed: {err}")
-                    await ctx.send(f"💬 Instagram refused that reply: {err}")
-                    return
-    except Exception as e:
-        print(f"igreply error: {e}")
-        await ctx.send("💬 The reply glitched on the way to Instagram — it was not posted.")
+    ok, kind, err = await _ig_post_reply(comment_id, reply_text)
+    if not ok:
+        if kind == "not-linked":
+            await ctx.send("💬 Can't reply — Instagram isn't linked yet (`!iglink` first).")
+        elif kind == "refused":
+            await ctx.send(f"💬 Instagram refused that reply: {err}")
+        else:
+            await ctx.send("💬 The reply glitched on the way to Instagram — it was not posted.")
         return
     await ctx.send("💬✅ **Reply posted** as Marvin Vance on Instagram.")
     await log_activity(f"💬 Marvin replied to an Instagram comment via the API · {_now_et()}")
@@ -2560,6 +2626,372 @@ async def igclear(ctx, *, comment_id: str = None):
         await ctx.send(f"✅ **Cleared.** Comment `{comment_id}` is back in the normal queue — it will show up in the next `!igcomments`.")
     else:
         await ctx.send(f"🚨 No flagged Instagram comment with ID `{comment_id}` — nothing was changed.")
+
+# ---------------------------------------------------------
+# SELF-REPLY WITH DIGIDAD APPROVAL — YouTube + Instagram
+# (Fire Phoenix, 2026-12-03)
+# Marvin now answers comments on his own YouTube videos and
+# Instagram posts himself: when a poll cycle stores a NEW comment
+# that PASSED the child-safety screen, he drafts a reply in his own
+# voice and shows it to Digidad in a Discord DM first. Nothing posts
+# until Digidad approves it — ✅ posts Marvin's draft, ❌ skips it,
+# and a plain-text message from Digidad in that DM is posted
+# instead, word for word, as the reply to the newest pending
+# comment. Flagged comments NEVER enter this flow: the safety
+# screen still runs first and the emergency relay still owns them.
+# Per-platform kill switches: !ytautoreply / !igautoreply (admins).
+# ---------------------------------------------------------
+SELF_REPLY_PLATFORMS = {
+    "youtube": {
+        "label": "YouTube", "emoji": "📺",
+        "table": "marvin_youtube_comments",
+        "setting": "yt_autoreply", "command": "ytautoreply",
+    },
+    "instagram": {
+        "label": "Instagram", "emoji": "📸",
+        "table": "marvin_instagram_comments",
+        "setting": "ig_autoreply", "command": "igautoreply",
+    },
+}
+
+_self_reply_tables_ready = False
+
+async def _ensure_self_reply_tables():
+    global _self_reply_tables_ready
+    if _self_reply_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_pending_replies (
+                    id SERIAL PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    post_ref TEXT,
+                    post_link TEXT,
+                    author TEXT,
+                    comment_text TEXT,
+                    draft_text TEXT,
+                    dm_message_id BIGINT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE (platform, comment_id)
+                );
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_platform_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+            """)
+        _self_reply_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"Self-reply tables ensure error: {e}")
+        return False
+
+async def _get_autoreply_enabled(platform):
+    """Self-reply toggle for one platform. Defaults to ON (Digidad
+    approved the flow on 2026-12-03) until an admin turns it off.
+    Returns False when the database is unreachable, so a glitch can
+    never start drafts nobody approved the plumbing for."""
+    if not await _ensure_self_reply_tables():
+        return False
+    key = SELF_REPLY_PLATFORMS[platform]["setting"]
+    try:
+        async with DB_POOL.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT value FROM marvin_platform_settings WHERE key = $1;", key)
+    except Exception as e:
+        print(f"Self-reply setting read error: {e}")
+        return False
+    return (value or "on").strip().lower() != "off"
+
+async def _set_autoreply_enabled(platform, enabled):
+    if not await _ensure_self_reply_tables():
+        return False
+    key = SELF_REPLY_PLATFORMS[platform]["setting"]
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_platform_settings (key, value) VALUES ($1, $2)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;""",
+                key, "on" if enabled else "off")
+        return True
+    except Exception as e:
+        print(f"Self-reply setting write error: {e}")
+        return False
+
+def _self_reply_draft_sync(platform, post_ref, author, text):
+    """Marvin writes ONE short reply to a comment on his own post, in
+    his own voice, using the same Gemini chat machinery and the same
+    SYSTEM_INSTRUCTION persona as his Discord conversations. Sync,
+    matching how the rest of the bot calls Gemini; returns '' on any
+    failure so the comment simply stays in the normal queue."""
+    label = SELF_REPLY_PLATFORMS[platform]["label"]
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(
+                f"Someone just left a comment on YOUR {label} post.\n"
+                f"Post: {post_ref}\n"
+                f"Comment author: {author}\n"
+                f"Their comment: {text}\n\n"
+                "Write ONE short reply comment back to them, in your own voice — "
+                "a sentence or two, the way you would actually answer a comment on "
+                "your own post. Output ONLY the reply text itself: no quotation "
+                "marks around it, no preamble, no tags, no stage directions."
+            ),
+            config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION),
+        )
+        draft = (resp.text or "").strip()
+    except Exception as e:
+        print(f"Self-reply draft error: {e}")
+        return ""
+    # Hidden plumbing tags never belong in a posted comment.
+    draft = re.sub(r"\[.*?\]", "", draft).strip()
+    if len(draft) >= 2 and draft[0] == draft[-1] and draft[0] in "\"“”":
+        draft = draft[1:-1].strip()
+    return draft[:1000].strip()
+
+async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
+                                  author, text, is_self=False):
+    """Self-reply entry point, called by both comment pollers for
+    every NEW comment that passed the safety screen. Drafts Marvin's
+    reply, stores the pending record, and DMs it to Digidad for
+    approval. Best-effort: any failure leaves the comment in the
+    normal !ytcomments / !igcomments queue, exactly as before this
+    feature existed."""
+    try:
+        if is_self:
+            return
+        if not await _get_autoreply_enabled(platform):
+            return
+        if not await _ensure_self_reply_tables():
+            return
+        async with DB_POOL.acquire() as conn:
+            existing = await conn.fetchval(
+                "SELECT 1 FROM marvin_pending_replies WHERE platform = $1 AND comment_id = $2;",
+                platform, comment_id)
+        if existing:
+            return
+        draft = await asyncio.to_thread(
+            _self_reply_draft_sync, platform, post_ref, author, text)
+        if not draft:
+            return
+        meta = SELF_REPLY_PLATFORMS[platform]
+        async with DB_POOL.acquire() as conn:
+            row_id = await conn.fetchval(
+                """INSERT INTO marvin_pending_replies
+                   (platform, comment_id, post_ref, post_link, author, comment_text, draft_text, status)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+                   ON CONFLICT (platform, comment_id) DO NOTHING
+                   RETURNING id;""",
+                platform, comment_id, post_ref, post_link, author, text, draft)
+        if row_id is None:
+            return
+        lines = [
+            "✍️ **Marvin drafted a reply — your call, Digidad**",
+            f"{meta['emoji']} **{meta['label']}** · {post_ref}",
+        ]
+        if post_link:
+            lines.append(f"🔗 {post_link}")
+        lines += [
+            f"**{author}:** {text}",
+            "",
+            "His draft reply:",
+            f"> {draft.replace(chr(10), ' ')}",
+            "",
+            "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
+        ]
+        try:
+            user = await bot.fetch_user(DIGIDAD_USER_ID)
+            dm_message = await user.send("\n".join(lines)[:2000]) if user else None
+        except Exception as e:
+            print(f"Self-reply approval DM error: {e}")
+            dm_message = None
+        if dm_message is None:
+            # No approval path — undo the pending record so the
+            # comment falls back to the normal queue instead of
+            # getting stuck where nobody can approve it.
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM marvin_pending_replies WHERE id = $1;", row_id)
+            return
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_pending_replies SET dm_message_id = $1 WHERE id = $2;",
+                dm_message.id, row_id)
+            await conn.execute(
+                f"UPDATE {meta['table']} SET surfaced = TRUE WHERE comment_id = $1;",
+                comment_id)
+        for emoji in ("✅", "❌"):
+            try:
+                await dm_message.add_reaction(emoji)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"Self-reply queue error: {e}")
+
+async def _post_pending_reply(row, text, new_status):
+    """Post `text` as the reply for one pending record through the
+    platform's own posting path, then mark the record and log the
+    posted reply to #marvin-activity. Returns (True, None) when the
+    reply actually posted, else (False, plain-language reason)."""
+    platform = row["platform"]
+    meta = SELF_REPLY_PLATFORMS[platform]
+    if platform == "youtube":
+        ok, kind, err = await _yt_post_reply(row["comment_id"], text)
+    else:
+        ok, kind, err = await _ig_post_reply(row["comment_id"], text)
+    if not ok:
+        if kind == "not-linked":
+            return False, f"{meta['label']} isn't linked right now"
+        if kind == "refused":
+            return False, f"{meta['label']} refused it ({err})"
+        return False, f"it glitched on the way out ({err})"
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_pending_replies SET status = $1 WHERE id = $2;",
+                new_status, row["id"])
+    except Exception as e:
+        print(f"Pending reply status update error: {e}")
+    await log_activity(
+        f"💬 Marvin replied on {meta['label']} to {row['author']}: \"{text}\" · {_now_et()}")
+    return True, None
+
+async def _confirm_in_dm(channel, approval_message, text_out):
+    """Short confirmation in Digidad's DM thread, replying to the
+    approval message when it could be fetched. Best-effort."""
+    try:
+        if approval_message is not None:
+            await approval_message.reply(text_out[:2000])
+        elif channel is not None:
+            await channel.send(text_out[:2000])
+    except Exception as e:
+        print(f"Self-reply DM confirm error: {e}")
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    """Digidad approves or skips a pending self-reply by reacting on
+    its approval DM: ✅ posts Marvin's draft, ❌ skips it. Only
+    Digidad's reactions on tracked approval messages count."""
+    try:
+        if payload.user_id != DIGIDAD_USER_ID:
+            return
+        emoji = (payload.emoji.name or "").replace("\ufe0f", "")
+        if emoji not in ("✅", "❌"):
+            return
+        if not await _ensure_self_reply_tables():
+            return
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT * FROM marvin_pending_replies
+                   WHERE dm_message_id = $1 AND status = 'pending';""",
+                payload.message_id)
+        if not row:
+            return
+        row = dict(row)
+        meta = SELF_REPLY_PLATFORMS[row["platform"]]
+        channel = bot.get_channel(payload.channel_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(payload.channel_id)
+            except Exception:
+                channel = None
+        approval_message = None
+        if channel is not None:
+            try:
+                approval_message = await channel.fetch_message(payload.message_id)
+            except Exception:
+                approval_message = None
+        if emoji == "❌":
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "UPDATE marvin_pending_replies SET status = 'skipped' WHERE id = $1;",
+                    row["id"])
+            await _confirm_in_dm(
+                channel, approval_message,
+                f"Skipped ❌ — no reply to {row['author']} on {meta['label']}.")
+            return
+        posted, reason = await _post_pending_reply(row, row["draft_text"], "posted")
+        if posted:
+            await _confirm_in_dm(
+                channel, approval_message,
+                f"Posted ✅ — live on {meta['label']} under {row['author']}'s comment.")
+        else:
+            await _confirm_in_dm(
+                channel, approval_message,
+                f"⚠️ That reply didn't post ({reason}) — it's still pending, "
+                "so react ✅ to retry or send different words.")
+    except Exception as e:
+        print(f"Self-reply reaction error: {e}")
+
+async def _handle_digidad_pending_reply_text(message):
+    """Digidad answered a pending-reply approval DM with plain words
+    instead of a reaction: those exact words are posted as the reply
+    to the most recent pending comment. Returns True when the message
+    was consumed as replacement wording, so on_message does not also
+    treat it as an ordinary chat message."""
+    if not await _ensure_self_reply_tables():
+        return False
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT * FROM marvin_pending_replies
+               WHERE status = 'pending'
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1;""")
+    if not row:
+        return False
+    words = (message.content or "").strip()
+    if not words:
+        return False
+    row = dict(row)
+    meta = SELF_REPLY_PLATFORMS[row["platform"]]
+    posted, reason = await _post_pending_reply(row, words, "replaced")
+    if posted:
+        await message.reply(
+            (f"Posted ✅ — your words on {meta['label']} under {row['author']}'s comment:\n"
+             f"> {words}")[:2000])
+    else:
+        await message.reply(
+            f"⚠️ Those words didn't post ({reason}) — the reply is still pending, "
+            "so react ✅ on my draft to retry or send the words again.")
+    return True
+
+async def _autoreply_toggle(ctx, platform, setting):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    meta = SELF_REPLY_PLATFORMS[platform]
+    if setting:
+        choice = setting.strip().lower()
+        if choice in ("on", "off"):
+            if not await _set_autoreply_enabled(platform, choice == "on"):
+                await ctx.send(f"✍️ My {meta['label']} self-reply setting is offline — no database connection.")
+                return
+        else:
+            await ctx.send(f"✍️ Usage: `!{meta['command']} on|off` — or no argument to see the current state.")
+            return
+    enabled = await _get_autoreply_enabled(platform)
+    if enabled:
+        await ctx.send(
+            f"✍️ {meta['label']} self-reply is **ON** — Marvin drafts a reply to each new "
+            "comment and shows it to Digidad in a DM; nothing posts until Digidad approves it.")
+    else:
+        await ctx.send(
+            f"✍️ {meta['label']} self-reply is **OFF** — new comments just queue for "
+            f"the comments command, with no drafts and no approval DMs.")
+
+@bot.command(name="ytautoreply")
+async def ytautoreply(ctx, *, setting: str = None):
+    await _autoreply_toggle(ctx, "youtube", setting)
+
+@bot.command(name="igautoreply")
+async def igautoreply(ctx, *, setting: str = None):
+    await _autoreply_toggle(ctx, "instagram", setting)
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
