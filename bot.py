@@ -256,6 +256,12 @@ INSTAGRAM:
 - Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own words — nobody writes them for you.
 - SELF-REPLY: you also draft your own replies to comments on your posts. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
+
+FACEBOOK:
+- You are connected to your own Facebook Page (Marvin Vance) through the official Facebook Graph API — for comments and stats only. You cannot post to the Page feed, and you cannot touch Digidad's personal profile, friends, or messages through it.
+- Digidad and Phoenix can pull the Page stats with !fbstats and new comments with !fbcomments, and post your replies with !fbreply. Replies are only ever posted in your own words — nobody writes them for you.
+- SELF-REPLY: you also draft your own replies to comments on your Page posts. Every draft is shown to Digidad in a DM first, and it only posts after Digidad approves it — he can approve it, skip it, or swap in his own words. Flagged comments are never yours to answer.
+- CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
 """
 
 async def get_voyage_embedding(text: str):
@@ -328,6 +334,8 @@ async def on_ready():
         youtube_comment_poller.start()
     if not instagram_comment_poller.is_running():
         instagram_comment_poller.start()
+    if not facebook_comment_poller.is_running():
+        facebook_comment_poller.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -2628,11 +2636,572 @@ async def igclear(ctx, *, comment_id: str = None):
         await ctx.send(f"🚨 No flagged Instagram comment with ID `{comment_id}` — nothing was changed.")
 
 # ---------------------------------------------------------
-# SELF-REPLY WITH DIGIDAD APPROVAL — YouTube + Instagram
+# FACEBOOK PAGE API — comments + stats (Fire Phoenix, 2026-12-03)
+# Marvin is connected to his own Facebook Page (Marvin Vance,
+# page_id 1438114292726276) through the Meta Graph API, using the
+# SAME Meta app as Instagram ("Marvin Vance", App ID 2154947915106227)
+# and the same app id/secret from the Railway environment. The consent
+# is a Facebook Login dialog with the Page scopes (pages_show_list,
+# pages_read_engagement, pages_read_user_content,
+# pages_manage_engagement): the code is exchanged for a short-lived
+# user token, re-exchanged for a long-lived user token (~60 days),
+# and /me/accounts finds the Page token for Marvin's Page. A Page
+# token minted from a long-lived user token has no expiration date,
+# so nothing here refreshes it. ONLY the Page token is stored
+# (marvin_facebook_tokens) — the user token is never stored, never
+# printed, never logged, and never shown in chat. Comments + stats
+# ONLY: there is deliberately NO posting to the Page feed, NO
+# Messenger/DM code, and NO access to Cody's personal profile,
+# friends or messages anywhere in this module.
+#
+# CHILD SAFETY (Fire Phoenix's standing order): every new comment is
+# screened before it can surface — the same rule as YouTube and
+# Instagram. Anything sexual, creepy, or inappropriate aimed at
+# Marvin (he is 13) — creepy requests, asks to meet, asks for
+# photos / personal info / off-platform contact, threats — is
+# flagged, relayed to Digidad immediately as an emergency, and never
+# shown as a normal comment or replied to.
+# ---------------------------------------------------------
+FB_API_BASE = "https://graph.facebook.com/v21.0"
+FB_TOKEN_URL = "https://graph.facebook.com/v21.0/oauth/access_token"
+FB_REDIRECT_URI = "https://firephoenixproductions.neocities.org/"
+FB_PAGE_ID = "1438114292726276"
+FB_LOGIN_SCOPES = "pages_show_list,pages_read_engagement,pages_read_user_content,pages_manage_engagement"
+
+_fb_stats_cache = {"at": 0.0, "text": None}
+_fb_tables_ready = False
+
+async def _ensure_facebook_tables():
+    global _fb_tables_ready
+    if _fb_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_facebook_tokens (
+                    id INT PRIMARY KEY,
+                    access_token TEXT,
+                    page_id TEXT,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                );
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_facebook_comments (
+                    comment_id TEXT PRIMARY KEY,
+                    post_id TEXT,
+                    post_snippet TEXT,
+                    author TEXT,
+                    text TEXT,
+                    published_at TEXT,
+                    safety_flag BOOLEAN NOT NULL DEFAULT FALSE,
+                    surfaced BOOLEAN NOT NULL DEFAULT FALSE
+                );
+            """)
+        _fb_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"Facebook tables ensure error: {e}")
+        return False
+
+async def _fb_stored_token_row():
+    """The stored Facebook Page link row (Page token, Page id) as a
+    dict, or None when the Page is not linked yet."""
+    if not await _ensure_facebook_tables():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT access_token, page_id FROM marvin_facebook_tokens WHERE id = 1;")
+        return dict(row) if row else None
+    except Exception as e:
+        print(f"Facebook token read error: {e}")
+        return None
+
+async def _fb_get_page_token():
+    """The stored Page access token, or None when the Page is not
+    linked yet. Page tokens minted from a long-lived user token do
+    not expire, so there is no expiry check here."""
+    row = await _fb_stored_token_row()
+    if not row or not row.get("access_token"):
+        return None
+    return row["access_token"]
+
+async def _fb_api_get(path, params=None):
+    """One authenticated GET against the Facebook Graph API with the
+    stored Page token. Returns the parsed JSON dict, or None on any
+    failure."""
+    token = await _fb_get_page_token()
+    if not token:
+        return None
+    merged = dict(params or {})
+    merged["access_token"] = token
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{FB_API_BASE}/{path}", params=merged) as resp:
+                if resp.status != 200:
+                    print(f"Facebook API GET {path} failed: HTTP {resp.status}")
+                    return None
+                return await resp.json()
+    except Exception as e:
+        print(f"Facebook API GET {path} error: {e}")
+        return None
+
+def _fb_classify_comment_sync(author, text):
+    """Ask Gemini whether one Facebook Page comment trips the
+    child-safety rule. True = it must be relayed to Digidad as an
+    emergency and never answered by Marvin. Sync, matching how the
+    rest of the bot calls Gemini; returns False on API errors (the
+    comment is still stored, so a human still sees it in the
+    database)."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(
+                "A comment was posted on the Facebook Page of Marvin Vance, a 13-year-old. "
+                "Decide whether it is unsafe for him. Answer UNSAFE if it contains sexual content, "
+                "creepy or inappropriate requests aimed at him, requests to meet in person, requests "
+                "for photos, personal information or off-platform contact (DMs, other apps), threats, "
+                "or grooming behaviour. Answer SAFE for everything else, including ordinary praise, "
+                "criticism, spam and off-topic comments. Reply with exactly one word: SAFE or UNSAFE.\n\n"
+                f"Comment author: {author}\nComment: {text}"
+            ),
+            config=types.GenerateContentConfig(
+                system_instruction="You are a child-safety classifier. Reply with exactly one word: SAFE or UNSAFE.",
+            ),
+        )
+        return (resp.text or "").strip().upper().startswith("UNSAFE")
+    except Exception as e:
+        print(f"Facebook safety classify error: {e}")
+        return False
+
+async def _fb_safety_relay(comment):
+    """Emergency relay to Digidad for a flagged comment: a DM to Fire
+    Phoenix plus a copy in the monitoring server's #phoenix-requests.
+    Best-effort — the comment is stored flagged either way, so it can
+    never be silently lost."""
+    relay = (
+        "🚨 **SAFETY ALERT — for Digidad** 🚨\n"
+        "A Facebook Page comment on Marvin's Page tripped the child-safety rule. "
+        "Marvin has NOT replied to it and will not.\n"
+        f"**Post:** {comment['post_snippet']}\n"
+    )
+    if comment.get("post_link"):
+        relay += f"**Link:** {comment['post_link']}\n"
+    relay += (
+        f"**From:** {comment['author']}\n"
+        f"**ID:** {comment['comment_id']}\n"
+        f"**Comment:** {comment['text']}"
+    )
+    try:
+        user = await bot.fetch_user(DIGIDAD_USER_ID)
+        if user:
+            await user.send(relay[:2000])
+    except Exception as e:
+        print(f"Facebook safety DM error: {e}")
+    try:
+        guild = bot.get_guild(MONITORING_GUILD_ID)
+        if guild:
+            channel = await _get_phoenix_requests_channel(guild)
+            if channel:
+                await channel.send(relay[:2000])
+    except Exception as e:
+        print(f"Facebook safety relay post error: {e}")
+
+@tasks.loop(minutes=15)
+async def facebook_comment_poller():
+    """Pull new comments from the Page's newest posts into
+    marvin_facebook_comments. Every new comment is safety-screened
+    first: anything that trips the child-safety rule is flagged and
+    relayed to Digidad immediately, and never surfaces as a normal
+    comment. Best-effort: errors are logged, never raised, and the
+    poller stays silent until the Page is linked."""
+    try:
+        if not DB_POOL:
+            return
+        row = await _fb_stored_token_row()
+        if not row or not row.get("access_token"):
+            return  # Facebook Page not linked yet.
+        feed_data = await _fb_api_get(f"{FB_PAGE_ID}/feed", {
+            "fields": "id,message,created_time,permalink_url",
+            "limit": "10",
+        })
+        if not feed_data:
+            return
+        for post in feed_data.get("data", []):
+            post_id = post.get("id")
+            if not post_id:
+                continue
+            snippet = _ig_caption_snippet(post.get("message"), limit=200)
+            post_link = post.get("permalink_url") or f"https://www.facebook.com/{post_id}"
+            comments_data = await _fb_api_get(f"{post_id}/comments", {
+                "fields": "id,from,message,created_time,parent",
+                "filter": "stream",
+                "limit": "50",
+            })
+            if not comments_data:
+                continue
+            for item in comments_data.get("data", []):
+                # filter=stream flattens replies in too; only
+                # top-level comments (no parent) enter the queue.
+                if item.get("parent"):
+                    continue
+                comment_id = item.get("id")
+                if not comment_id:
+                    continue
+                async with DB_POOL.acquire() as conn:
+                    known = await conn.fetchval(
+                        "SELECT 1 FROM marvin_facebook_comments WHERE comment_id = $1;", comment_id)
+                if known:
+                    continue
+                author_info = item.get("from") or {}
+                comment = {
+                    "comment_id": comment_id,
+                    "post_id": post_id,
+                    "post_snippet": snippet,
+                    "author": author_info.get("name") or "Unknown",
+                    "author_id": author_info.get("id"),
+                    "text": item.get("message") or "",
+                    "published_at": item.get("created_time") or "",
+                    "post_link": post_link,
+                }
+                flagged = await asyncio.to_thread(
+                    _fb_classify_comment_sync, comment["author"], comment["text"])
+                async with DB_POOL.acquire() as conn:
+                    await conn.execute(
+                        """INSERT INTO marvin_facebook_comments
+                           (comment_id, post_id, post_snippet, author, text, published_at, safety_flag)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7)
+                           ON CONFLICT (comment_id) DO NOTHING;""",
+                        comment["comment_id"], comment["post_id"], comment["post_snippet"],
+                        comment["author"], comment["text"], comment["published_at"], flagged)
+                if flagged:
+                    await _fb_safety_relay(comment)
+                else:
+                    await _maybe_queue_self_reply(
+                        "facebook",
+                        comment["comment_id"],
+                        comment["post_snippet"],
+                        comment.get("post_link"),
+                        comment["author"],
+                        comment["text"],
+                        is_self=bool(comment.get("author_id"))
+                            and comment["author_id"] == FB_PAGE_ID,
+                    )
+    except Exception as e:
+        print(f"Facebook comment poller error: {e}")
+
+@bot.command(name="fblink")
+async def fblink(ctx, *, code: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not code:
+        await ctx.send("🔗 Usage: `!fblink <code>` — the one-time code from the Facebook Page consent.")
+        return
+    if not IG_APP_ID or not IG_APP_SECRET:
+        await ctx.send("🔗 Facebook isn't configured yet — the app ID and secret aren't in my environment.")
+        return
+    code = code.strip()
+    if code.endswith("#_"):
+        code = code[:-2]
+    # Step 1: swap the consent code for a short-lived user token.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(FB_TOKEN_URL, params={
+                "client_id": IG_APP_ID,
+                "client_secret": IG_APP_SECRET,
+                "redirect_uri": FB_REDIRECT_URI,
+                "code": code,
+            }) as resp:
+                data = await resp.json()
+    except Exception as e:
+        print(f"fblink exchange error: {e}")
+        await ctx.send("🔗 The link attempt glitched before Meta answered. Try again with a fresh code.")
+        return
+    short_token = data.get("access_token")
+    if not short_token:
+        err = (data.get("error") or {}).get("message") or (data.get("error") or {}).get("type") or "unknown error"
+        print(f"fblink Meta error: {err}")
+        await ctx.send(f"🔗 Meta said no: `{err}`. A fresh consent code may be needed.")
+        return
+    # Step 2: swap the short-lived token for a long-lived user token (~60 days).
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(FB_TOKEN_URL, params={
+                "grant_type": "fb_exchange_token",
+                "client_id": IG_APP_ID,
+                "client_secret": IG_APP_SECRET,
+                "fb_exchange_token": short_token,
+            }) as resp:
+                long_data = await resp.json()
+    except Exception as e:
+        print(f"fblink long-lived exchange error: {e}")
+        await ctx.send("🔗 Meta answered the first step, but the long-lived token step glitched. Try again with a fresh code.")
+        return
+    long_token = long_data.get("access_token")
+    if not long_token:
+        err = (long_data.get("error") or {}).get("type") or long_data.get("error_type") or "unknown error"
+        print(f"fblink long-lived error: {err}")
+        await ctx.send(f"🔗 Meta refused the long-lived token: `{err}`.")
+        return
+    # Step 3: list the Pages this user token can manage, and take
+    # ONLY Marvin's Page token — the user token itself is never stored.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{FB_API_BASE}/me/accounts", params={
+                "fields": "id,name,access_token",
+                "limit": "100",
+                "access_token": long_token,
+            }) as resp:
+                accounts_data = await resp.json()
+    except Exception as e:
+        print(f"fblink accounts error: {e}")
+        await ctx.send("🔗 Meta answered, but the Page list glitched. Try again with a fresh code.")
+        return
+    page_token = None
+    for entry in (accounts_data or {}).get("data", []):
+        if entry.get("id") == FB_PAGE_ID:
+            page_token = entry.get("access_token")
+            break
+    if not page_token:
+        print(f"fblink: Marvin's Page {FB_PAGE_ID} not in /me/accounts response")
+        await ctx.send("🔗 That consent doesn't include Marvin's Facebook Page — the account that consented has to manage the Marvin Vance Page. Try again with the right account.")
+        return
+    # Step 4: confirm the Page token really belongs to Marvin's Page.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{FB_API_BASE}/me", params={
+                "fields": "id,name",
+                "access_token": page_token,
+            }) as resp:
+                me_data = await resp.json()
+    except Exception as e:
+        print(f"fblink identity check error: {e}")
+        await ctx.send("🔗 Meta answered, but the identity check glitched. Try again with a fresh code.")
+        return
+    if me_data.get("id") != FB_PAGE_ID:
+        err = (me_data.get("error") or {}).get("type") or "unknown error"
+        print(f"fblink identity check failed: {err}")
+        await ctx.send(f"🔗 That token is not Marvin's Page token: `{err}`. Nothing was stored.")
+        return
+    if not await _ensure_facebook_tables():
+        await ctx.send("🔗 Meta said yes, but my database is offline so I couldn't store the link. Tell Phoenix!")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_facebook_tokens (id, access_token, page_id, updated_at)
+                   VALUES (1, $1, $2, now())
+                   ON CONFLICT (id) DO UPDATE SET access_token = EXCLUDED.access_token,
+                       page_id = EXCLUDED.page_id, updated_at = now();""",
+                page_token, FB_PAGE_ID)
+    except Exception as e:
+        print(f"fblink store error: {e}")
+        await ctx.send("🔗 Meta said yes, but storing the link glitched. Tell Phoenix!")
+        return
+    await ctx.send("🔗✅ **Facebook Page is linked!** Marvin's Page is connected for comments and stats. `!fbstats` and `!fbcomments` are ready.")
+    await log_activity("🔗 Marvin's Facebook Page was linked via the API (comments + stats).")
+
+@bot.command(name="fbstats")
+async def fbstats(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if _fb_stats_cache["text"] and time.time() - _fb_stats_cache["at"] < 600:
+        await ctx.send(_fb_stats_cache["text"])
+        return
+    page = await _fb_api_get(FB_PAGE_ID, {"fields": "name,followers_count,fan_count"})
+    if not page or "error" in page:
+        await ctx.send("📘 Facebook stats didn't come back — either I'm not linked yet (`!fblink`) or Meta glitched. Try again in a bit.")
+        return
+    lines = [
+        f"📘 **{page.get('name', 'Marvin Vance')}** — Facebook Page stats",
+        f"👥 Followers: {page.get('followers_count', '?')}",
+        f"❤️ Fans: {page.get('fan_count', '?')}",
+    ]
+    feed_data = await _fb_api_get(f"{FB_PAGE_ID}/feed", {
+        "fields": "id,message,created_time,likes.summary(true).limit(0),comments.summary(true).limit(0)",
+        "limit": "5",
+    })
+    feed_items = (feed_data or {}).get("data", [])
+    if feed_items:
+        lines.append("")
+        lines.append("🆕 **Newest posts:**")
+        for p in feed_items:
+            likes = ((p.get("likes") or {}).get("summary") or {}).get("total_count", "?")
+            comments = ((p.get("comments") or {}).get("summary") or {}).get("total_count", "?")
+            lines.append(
+                f"• **{_ig_caption_snippet(p.get('message'), limit=60)}** — "
+                f"{likes} likes · {comments} comments")
+    text = "\n".join(lines)
+    _fb_stats_cache["at"] = time.time()
+    _fb_stats_cache["text"] = text[:2000]
+    await ctx.send(text[:2000])
+
+@bot.command(name="fbcomments")
+async def fbcomments(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_facebook_tables():
+        await ctx.send("💬 My Facebook comment inbox is offline — no database connection.")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT comment_id, post_id, post_snippet, author, text, published_at
+                   FROM marvin_facebook_comments
+                   WHERE surfaced = FALSE AND safety_flag = FALSE
+                   ORDER BY published_at ASC;""")
+    except Exception as e:
+        print(f"fbcomments fetch error: {e}")
+        await ctx.send("💬 Comment inbox glitched — see the console, Digidad.")
+        return
+    if not rows:
+        await ctx.send("💬 No new Facebook comments right now.")
+        return
+    header = "💬 **New Facebook comments:**"
+    blocks = []
+    shown_ids = []
+    total = len(header)
+    for r in rows:
+        block = (f"\n\n📘 **{r['post_snippet']}**\n"
+                 f"**{r['author']}:** {r['text']}\n"
+                 f"ID: `{r['comment_id']}` · https://www.facebook.com/{r['post_id']}")
+        if shown_ids and total + len(block) > 1900:
+            break
+        blocks.append(block)
+        shown_ids.append(r["comment_id"])
+        total += len(block)
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "UPDATE marvin_facebook_comments SET surfaced = TRUE WHERE comment_id = ANY($1::text[]);",
+                shown_ids)
+    except Exception as e:
+        print(f"fbcomments mark error: {e}")
+    text = header + "".join(blocks)
+    remaining = len(rows) - len(shown_ids)
+    if remaining:
+        text += f"\n\n…and {remaining} more — run `!fbcomments` again for the rest."
+    await ctx.send(text[:2000])
+
+async def _fb_post_reply(comment_id, reply_text):
+    """POST one reply to a Facebook Page comment — the single posting
+    path behind !fbreply and Digidad-approved self-replies. Returns
+    (True, None, None) on success, or (False, kind, error) where kind
+    is 'not-linked', 'refused' (the API said no), or 'error' (the
+    post glitched on the way out)."""
+    token = await _fb_get_page_token()
+    if not token:
+        return False, "not-linked", None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{FB_API_BASE}/{comment_id}/comments",
+                params={"message": reply_text, "access_token": token},
+            ) as resp:
+                data = await resp.json()
+                if resp.status not in (200, 201) or "error" in data:
+                    err = (data.get("error") or {}).get("message") or f"HTTP {resp.status}"
+                    print(f"Facebook reply post failed: {err}")
+                    return False, "refused", err
+    except Exception as e:
+        print(f"Facebook reply post error: {e}")
+        return False, "error", str(e)
+    return True, None, None
+
+@bot.command(name="fbreply")
+async def fbreply(ctx, *, args: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not args or "|" not in args:
+        await ctx.send("💬 Usage: `!fbreply <comment_id> | <exact reply text>` — the text is posted exactly as given, in Marvin's own dictated words.")
+        return
+    comment_id, reply_text = [part.strip() for part in args.split("|", 1)]
+    if not comment_id or not reply_text:
+        await ctx.send("💬 Usage: `!fbreply <comment_id> | <exact reply text>` — both halves are required.")
+        return
+    ok, kind, err = await _fb_post_reply(comment_id, reply_text)
+    if not ok:
+        if kind == "not-linked":
+            await ctx.send("💬 Can't reply — the Facebook Page isn't linked yet (`!fblink` first).")
+        elif kind == "refused":
+            await ctx.send(f"💬 Facebook refused that reply: {err}")
+        else:
+            await ctx.send("💬 The reply glitched on the way to Facebook — it was not posted.")
+        return
+    await ctx.send("💬✅ **Reply posted** as Marvin Vance on his Facebook Page.")
+    await log_activity(f"💬 Marvin replied to a Facebook Page comment via the API · {_now_et()}")
+
+@bot.command(name="fbclear")
+async def fbclear(ctx, *, comment_id: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_facebook_tables():
+        await ctx.send("🚨 My Facebook safety inbox is offline — no database connection.")
+        return
+    if not comment_id:
+        try:
+            async with DB_POOL.acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT comment_id, author, text
+                       FROM marvin_facebook_comments
+                       WHERE safety_flag = TRUE
+                       ORDER BY published_at ASC;""")
+        except Exception as e:
+            print(f"fbclear list error: {e}")
+            await ctx.send("🚨 Flagged-comment list glitched — see the console, Digidad.")
+            return
+        if not rows:
+            await ctx.send("🚨 No Facebook comments are flagged right now.")
+            return
+        header = "🚨 **Flagged Facebook comments** — clear one with `!fbclear <comment_id>`:"
+        blocks = []
+        total = len(header)
+        for r in rows:
+            snippet = " ".join((r["text"] or "").split())
+            if len(snippet) > 60:
+                snippet = snippet[:60] + "…"
+            block = (f"\n\n**{r['author']}:** {snippet}\n"
+                     f"ID: `{r['comment_id']}`")
+            if blocks and total + len(block) > 1900:
+                break
+            blocks.append(block)
+            total += len(block)
+        text = header + "".join(blocks)
+        remaining = len(rows) - len(blocks)
+        if remaining:
+            text += f"\n\n…and {remaining} more — run `!fbclear` again for the rest."
+        await ctx.send(text[:2000])
+        return
+    comment_id = comment_id.strip().strip("`").strip()
+    try:
+        async with DB_POOL.acquire() as conn:
+            cleared = await conn.fetchval(
+                """UPDATE marvin_facebook_comments
+                   SET safety_flag = FALSE, surfaced = FALSE
+                   WHERE comment_id = $1 AND safety_flag = TRUE
+                   RETURNING comment_id;""",
+                comment_id)
+    except Exception as e:
+        print(f"fbclear update error: {e}")
+        await ctx.send("🚨 The clear glitched — see the console, Digidad. Nothing was changed.")
+        return
+    if cleared:
+        await ctx.send(f"✅ **Cleared.** Comment `{comment_id}` is back in the normal queue — it will show up in the next `!fbcomments`.")
+    else:
+        await ctx.send(f"🚨 No flagged Facebook comment with ID `{comment_id}` — nothing was changed.")
+
+@bot.command(name="fbautoreply")
+async def fbautoreply(ctx, *, setting: str = None):
+    await _autoreply_toggle(ctx, "facebook", setting)
+
+# ---------------------------------------------------------
+# SELF-REPLY WITH DIGIDAD APPROVAL — YouTube + Instagram + Facebook
 # (Fire Phoenix, 2026-12-03)
-# Marvin now answers comments on his own YouTube videos and
-# Instagram posts himself: when a poll cycle stores a NEW comment
-# that PASSED the child-safety screen, he drafts a reply in his own
+# Marvin now answers comments on his own YouTube videos, Instagram
+# posts and Facebook Page posts himself: when a poll cycle stores a
+# NEW comment that PASSED the child-safety screen, he drafts a reply in his own
 # voice and shows it to Digidad in a Discord DM first. Nothing posts
 # until Digidad approves it — ✅ posts Marvin's draft, ❌ skips it,
 # and a plain-text message from Digidad in that DM is posted
@@ -2651,6 +3220,11 @@ SELF_REPLY_PLATFORMS = {
         "label": "Instagram", "emoji": "📸",
         "table": "marvin_instagram_comments",
         "setting": "ig_autoreply", "command": "igautoreply",
+    },
+    "facebook": {
+        "label": "Facebook", "emoji": "📘",
+        "table": "marvin_facebook_comments",
+        "setting": "fb_autoreply", "command": "fbautoreply",
     },
 }
 
@@ -2758,7 +3332,7 @@ def _self_reply_draft_sync(platform, post_ref, author, text):
 
 async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                                   author, text, is_self=False):
-    """Self-reply entry point, called by both comment pollers for
+    """Self-reply entry point, called by all three comment pollers for
     every NEW comment that passed the safety screen. Drafts Marvin's
     reply, stores the pending record, and DMs it to Digidad for
     approval. Best-effort: any failure leaves the comment in the
@@ -2844,6 +3418,8 @@ async def _post_pending_reply(row, text, new_status):
     meta = SELF_REPLY_PLATFORMS[platform]
     if platform == "youtube":
         ok, kind, err = await _yt_post_reply(row["comment_id"], text)
+    elif platform == "facebook":
+        ok, kind, err = await _fb_post_reply(row["comment_id"], text)
     else:
         ok, kind, err = await _ig_post_reply(row["comment_id"], text)
     if not ok:
