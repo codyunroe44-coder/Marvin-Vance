@@ -1619,7 +1619,7 @@ async def video(ctx, *, prompt: str = "Marvin dancing under neon lights in the S
 # ---------------------------------------------------------
 YT_TOKEN_URL = "https://oauth2.googleapis.com/token"
 YT_API_BASE = "https://www.googleapis.com/youtube/v3"
-DIGIDAD_USER_ID = 657970330362707979  # Fire Phoenix — safety relays go to him
+DIGIDAD_USER_ID = 1429408267767124088  # Fire Phoenix — safety relays go to him
 
 async def _get_digidad_user():
     """Resolve Digidad's Discord user for a DM: the bot's cache
