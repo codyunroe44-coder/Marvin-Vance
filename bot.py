@@ -2004,14 +2004,22 @@ async def ytreply(ctx, *, args: str = None):
 # INSTAGRAM API — comments + stats (Fire Phoenix, 2026-12-03)
 # Marvin is connected to the @firephoenix20067 Instagram account
 # (the joint Digidad + Marvin account, a professional Creator
-# account) through the official Instagram API with Instagram Login:
-# account/post stats and new comments are read, and Digidad posts
-# Marvin's dictated replies through !igreply. There is deliberately
-# NO media-posting and NO delete code anywhere in this module. The
-# app id/secret come from the Railway environment; the long-lived
-# access token (~60 days) lives only in the marvin_instagram_tokens
-# table — it is never printed, never logged, and never shown in
-# chat. The poller refreshes it when fewer than 10 days remain.
+# account) through the Meta Graph API. Meta's newer apps cannot
+# use the classic Instagram Login, so this module uses Facebook
+# Login for Business (Unified Login): the consent is granted
+# through the app's Unified Login configuration (IG_CONFIG_ID),
+# the code is exchanged at graph.facebook.com's oauth/access_token
+# endpoint, and every data call runs against graph.facebook.com
+# for the Instagram account id stored at link time
+# (IG_USER_ID_DEFAULT until then). Granted scopes: instagram_basic
+# and instagram_manage_comments. Account/post stats and new
+# comments are read, and Digidad posts Marvin's dictated replies
+# through !igreply. There is deliberately NO media-posting and NO
+# delete code anywhere in this module. The app id/secret come from
+# the Railway environment; the long-lived access token (~60 days)
+# lives only in the marvin_instagram_tokens table — it is never
+# printed, never logged, and never shown in chat. The poller
+# refreshes it when fewer than 10 days remain.
 #
 # CHILD SAFETY (Fire Phoenix's standing order): every new comment is
 # screened before it can surface — the same rule as YouTube.
@@ -2021,9 +2029,11 @@ async def ytreply(ctx, *, args: str = None):
 # Digidad immediately as an emergency, and never shown as a normal
 # comment or replied to.
 # ---------------------------------------------------------
-IG_API_BASE = "https://graph.instagram.com"
-IG_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
+IG_API_BASE = "https://graph.facebook.com/v21.0"
+IG_TOKEN_URL = "https://graph.facebook.com/v21.0/oauth/access_token"
 IG_REDIRECT_URI = "https://firephoenixproductions.neocities.org/"
+IG_CONFIG_ID = "1680390676795574"
+IG_USER_ID_DEFAULT = "17841478076440420"
 
 _ig_stats_cache = {"at": 0.0, "text": None}
 _ig_tables_ready = False
@@ -2090,17 +2100,19 @@ async def _ig_get_access_token():
     return row["access_token"]
 
 async def _ig_refresh_token(row):
-    """Refresh the long-lived token (Instagram requires it to be at
-    least 24 hours old and still valid). Best-effort: True on
-    success, with the stored row updated in place."""
+    """Refresh the long-lived token by re-exchanging it
+    (fb_exchange_token) while it is still valid. Best-effort: True
+    on success, with the stored row updated in place."""
     token = (row or {}).get("access_token")
     if not token:
         return False
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{IG_API_BASE}/refresh_access_token", params={
-                "grant_type": "ig_refresh_token",
-                "access_token": token,
+            async with session.get(IG_TOKEN_URL, params={
+                "grant_type": "fb_exchange_token",
+                "client_id": IG_APP_ID,
+                "client_secret": IG_APP_SECRET,
+                "fb_exchange_token": token,
             }) as resp:
                 data = await resp.json()
         new_token = data.get("access_token")
@@ -2229,10 +2241,10 @@ async def instagram_comment_poller():
         if expires_at and (expires_at - datetime.now(ZoneInfo("UTC"))).total_seconds() < 10 * 24 * 3600:
             if await _ig_refresh_token(row):
                 row = await _ig_stored_token_row() or row
-        ig_user_id = row.get("ig_user_id") or "me"
+        ig_user_id = row.get("ig_user_id") or IG_USER_ID_DEFAULT
         media_data = await _ig_api_get(f"{ig_user_id}/media", {
-            "fields": "id,caption,timestamp,permalink",
-            "limit": "10",
+            "fields": "id,caption,like_count,comments_count,timestamp,permalink",
+            "limit": "5",
         })
         if not media_data:
             return
@@ -2242,7 +2254,8 @@ async def instagram_comment_poller():
                 continue
             caption = _ig_caption_snippet(media.get("caption"), limit=200)
             comments_data = await _ig_api_get(f"{media_id}/comments", {
-                "fields": "id,text,username,timestamp",
+                "fields": "id,text,username,timestamp,like_count",
+                "limit": "25",
             })
             if not comments_data:
                 continue
@@ -2297,10 +2310,9 @@ async def iglink(ctx, *, code: str = None):
     # Step 1: swap the consent code for a short-lived token.
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(IG_TOKEN_URL, data={
+            async with session.get(IG_TOKEN_URL, params={
                 "client_id": IG_APP_ID,
                 "client_secret": IG_APP_SECRET,
-                "grant_type": "authorization_code",
                 "redirect_uri": IG_REDIRECT_URI,
                 "code": code,
             }) as resp:
@@ -2309,26 +2321,20 @@ async def iglink(ctx, *, code: str = None):
         print(f"iglink exchange error: {e}")
         await ctx.send("🔗 The link attempt glitched before Instagram answered. Try again with a fresh code.")
         return
-    short_token = None
-    ig_user_id = None
-    if isinstance(data.get("data"), list) and data["data"]:
-        short_token = data["data"][0].get("access_token")
-        ig_user_id = data["data"][0].get("user_id")
-    else:
-        short_token = data.get("access_token")
-        ig_user_id = data.get("user_id")
+    short_token = data.get("access_token")
     if not short_token:
-        err = data.get("error_message") or data.get("error_type") or "unknown error"
+        err = (data.get("error") or {}).get("message") or (data.get("error") or {}).get("type") or "unknown error"
         print(f"iglink Instagram error: {err}")
         await ctx.send(f"🔗 Instagram said no: `{err}`. A fresh consent code may be needed.")
         return
     # Step 2: swap the short-lived token for a long-lived one (~60 days).
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{IG_API_BASE}/access_token", params={
-                "grant_type": "ig_exchange_token",
+            async with session.get(IG_TOKEN_URL, params={
+                "grant_type": "fb_exchange_token",
+                "client_id": IG_APP_ID,
                 "client_secret": IG_APP_SECRET,
-                "access_token": short_token,
+                "fb_exchange_token": short_token,
             }) as resp:
                 long_data = await resp.json()
     except Exception as e:
@@ -2340,6 +2346,22 @@ async def iglink(ctx, *, code: str = None):
         err = (long_data.get("error") or {}).get("type") or long_data.get("error_type") or "unknown error"
         print(f"iglink long-lived error: {err}")
         await ctx.send(f"🔗 Instagram refused the long-lived token: `{err}`.")
+        return
+    # Step 3: confirm the token's identity with /me before storing.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{IG_API_BASE}/me", params={
+                "access_token": long_token,
+            }) as resp:
+                me_data = await resp.json()
+    except Exception as e:
+        print(f"iglink identity check error: {e}")
+        await ctx.send("🔗 Meta answered, but the identity check glitched. Try again with a fresh code.")
+        return
+    if not me_data.get("id"):
+        err = (me_data.get("error") or {}).get("type") or "unknown error"
+        print(f"iglink identity check failed: {err}")
+        await ctx.send(f"🔗 Meta would not confirm the linked account: `{err}`.")
         return
     if not await _ensure_instagram_tables():
         await ctx.send("🔗 Instagram said yes, but my database is offline so I couldn't store the link. Tell Phoenix!")
@@ -2353,7 +2375,7 @@ async def iglink(ctx, *, code: str = None):
                    VALUES (1, $1, $2, $3, now())
                    ON CONFLICT (id) DO UPDATE SET access_token = EXCLUDED.access_token,
                        ig_user_id = EXCLUDED.ig_user_id, expires_at = EXCLUDED.expires_at, updated_at = now();""",
-                long_token, str(ig_user_id) if ig_user_id is not None else None, expires_at)
+                long_token, IG_USER_ID_DEFAULT, expires_at)
     except Exception as e:
         print(f"iglink store error: {e}")
         await ctx.send("🔗 Instagram said yes, but storing the link glitched. Tell Phoenix!")
@@ -2368,7 +2390,9 @@ async def igstats(ctx):
     if _ig_stats_cache["text"] and time.time() - _ig_stats_cache["at"] < 600:
         await ctx.send(_ig_stats_cache["text"])
         return
-    me = await _ig_api_get("me", {"fields": "user_id,username,account_type,followers_count,media_count"})
+    token_row = await _ig_stored_token_row()
+    ig_user_id = (token_row or {}).get("ig_user_id") or IG_USER_ID_DEFAULT
+    me = await _ig_api_get(ig_user_id, {"fields": "username,followers_count,follows_count,media_count"})
     if not me or "error" in me:
         await ctx.send("📸 Instagram stats didn't come back — either I'm not linked yet (`!iglink`) or Meta glitched. Try again in a bit.")
         return
@@ -2376,10 +2400,10 @@ async def igstats(ctx):
         f"📸 **@{me.get('username', 'firephoenix20067')}** — Instagram stats",
         f"👥 Followers: {me.get('followers_count', '?')}",
         f"🖼️ Posts: {me.get('media_count', '?')}",
-        f"🏷️ Account type: {me.get('account_type', '?')}",
+        f"➡️ Following: {me.get('follows_count', '?')}",
     ]
-    media_data = await _ig_api_get(f"{me.get('user_id') or 'me'}/media", {
-        "fields": "id,caption,timestamp,like_count,comments_count,media_type",
+    media_data = await _ig_api_get(f"{ig_user_id}/media", {
+        "fields": "id,caption,like_count,comments_count,timestamp,permalink",
         "limit": "5",
     })
     media_items = (media_data or {}).get("data", [])
@@ -2461,7 +2485,7 @@ async def igreply(ctx, *, args: str = None):
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"{IG_API_BASE}/{comment_id}/replies",
-                data={"message": reply_text, "access_token": token},
+                params={"message": reply_text, "access_token": token},
             ) as resp:
                 data = await resp.json()
                 if resp.status not in (200, 201) or "error" in data:
