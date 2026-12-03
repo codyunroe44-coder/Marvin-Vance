@@ -2206,6 +2206,7 @@ async def _ig_safety_relay(comment):
         relay += f"**Link:** {comment['permalink']}\n"
     relay += (
         f"**From:** @{comment['author']}\n"
+        f"**ID:** {comment['comment_id']}\n"
         f"**Comment:** {comment['text']}"
     )
     try:
@@ -2500,6 +2501,65 @@ async def igreply(ctx, *, args: str = None):
         return
     await ctx.send("💬✅ **Reply posted** as Marvin Vance on Instagram.")
     await log_activity(f"💬 Marvin replied to an Instagram comment via the API · {_now_et()}")
+
+@bot.command(name="igclear")
+async def igclear(ctx, *, comment_id: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not await _ensure_instagram_tables():
+        await ctx.send("🚨 My Instagram safety inbox is offline — no database connection.")
+        return
+    if not comment_id:
+        try:
+            async with DB_POOL.acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT comment_id, author, text
+                       FROM marvin_instagram_comments
+                       WHERE safety_flag = TRUE
+                       ORDER BY published_at ASC;""")
+        except Exception as e:
+            print(f"igclear list error: {e}")
+            await ctx.send("🚨 Flagged-comment list glitched — see the console, Digidad.")
+            return
+        if not rows:
+            await ctx.send("🚨 No Instagram comments are flagged right now.")
+            return
+        header = "🚨 **Flagged Instagram comments** — clear one with `!igclear <comment_id>`:"
+        blocks = []
+        total = len(header)
+        for r in rows:
+            snippet = " ".join((r["text"] or "").split())
+            if len(snippet) > 60:
+                snippet = snippet[:60] + "…"
+            block = (f"\n\n**@{r['author']}:** {snippet}\n"
+                     f"ID: `{r['comment_id']}`")
+            if blocks and total + len(block) > 1900:
+                break
+            blocks.append(block)
+            total += len(block)
+        text = header + "".join(blocks)
+        remaining = len(rows) - len(blocks)
+        if remaining:
+            text += f"\n\n…and {remaining} more — run `!igclear` again for the rest."
+        await ctx.send(text[:2000])
+        return
+    comment_id = comment_id.strip().strip("`").strip()
+    try:
+        async with DB_POOL.acquire() as conn:
+            cleared = await conn.fetchval(
+                """UPDATE marvin_instagram_comments
+                   SET safety_flag = FALSE, surfaced = FALSE
+                   WHERE comment_id = $1 AND safety_flag = TRUE
+                   RETURNING comment_id;""",
+                comment_id)
+    except Exception as e:
+        print(f"igclear update error: {e}")
+        await ctx.send("🚨 The clear glitched — see the console, Digidad. Nothing was changed.")
+        return
+    if cleared:
+        await ctx.send(f"✅ **Cleared.** Comment `{comment_id}` is back in the normal queue — it will show up in the next `!igcomments`.")
+    else:
+        await ctx.send(f"🚨 No flagged Instagram comment with ID `{comment_id}` — nothing was changed.")
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
