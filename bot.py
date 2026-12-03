@@ -892,6 +892,18 @@ async def on_message(message):
     if bot.user in message.mentions:
         channel_active_states[message.channel.id] = True
 
+    # Remember Digidad's DM channel whenever he writes here. His DM
+    # privacy blocks bot-initiated DMs (user.send raises Forbidden),
+    # so approval + safety DMs are delivered into this EXISTING
+    # conversation instead — see _send_digidad_dm. This runs BEFORE
+    # commands are processed, so even a command message (like a
+    # retried !igdraft) seeds the channel the flow is about to need.
+    if is_dm and message.author.id == DIGIDAD_USER_ID:
+        try:
+            await _remember_digidad_dm_channel(message.channel.id)
+        except Exception as e:
+            print(f"Digidad DM channel capture error: {e}")
+
     # Process commands FIRST so !chipit, !recallall, etc., execute immediately
     await bot.process_commands(message)
     if message.content.startswith("!"):
@@ -1611,6 +1623,88 @@ async def _get_digidad_user():
         traceback.print_exc()
         return None
 
+DIGIDAD_DM_CHANNEL_KEY = "digidad_dm_channel_id"
+
+async def _remember_digidad_dm_channel(channel_id):
+    """Persist the ID of Digidad's existing DM channel with Marvin,
+    captured from his own messages (see on_message). His Discord DM
+    privacy blocks bot-initiated DMs — user.send() raises Forbidden
+    because the bot may not open a NEW DM to him — but sending into
+    the conversation he already has with Marvin works, so approval
+    and safety DMs are delivered there. Stored in
+    marvin_platform_settings, the bot's existing key-value settings
+    table, alongside the self-reply toggles."""
+    if not await _ensure_self_reply_tables():
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO marvin_platform_settings (key, value) VALUES ($1, $2)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;""",
+                DIGIDAD_DM_CHANNEL_KEY, str(channel_id))
+    except Exception as e:
+        print(f"Digidad DM channel store error: {e}")
+
+async def _stored_digidad_dm_channel():
+    """Resolve the stored Digidad DM channel, if one has been
+    captured: the bot's channel cache first, a fresh API fetch
+    second. Returns None when no channel is stored yet or it can no
+    longer be resolved."""
+    if not await _ensure_self_reply_tables():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT value FROM marvin_platform_settings WHERE key = $1;",
+                DIGIDAD_DM_CHANNEL_KEY)
+    except Exception as e:
+        print(f"Digidad DM channel read error: {e}")
+        return None
+    if not value:
+        return None
+    try:
+        channel_id = int(value)
+    except (TypeError, ValueError):
+        return None
+    channel = bot.get_channel(channel_id)
+    if channel is not None:
+        return channel
+    try:
+        return await bot.fetch_channel(channel_id)
+    except Exception:
+        print("Digidad DM channel fetch error:")
+        traceback.print_exc()
+        return None
+
+async def _send_digidad_dm(content):
+    """Deliver one message to Digidad's DM and report how it went.
+    His EXISTING DM channel with Marvin is tried FIRST — that is
+    the route that works; user.send() is only the fallback, because
+    Discord raises Forbidden when the bot tries to open a new DM
+    to him. Returns (message, error_name): the sent discord.Message
+    and None on success, or (None, the last failure's exception
+    class name) when both routes fail, so callers keep their
+    rollback / error-naming behaviour. Every failure logs its full
+    traceback, matching the 2026-12-03 DM-fix logging."""
+    last_error = None
+    channel = await _stored_digidad_dm_channel()
+    if channel is not None:
+        try:
+            return await channel.send(content), None
+        except Exception as e:
+            print("Digidad DM channel send error:")
+            traceback.print_exc()
+            last_error = type(e).__name__
+    user = await _get_digidad_user()
+    if user is None:
+        return None, last_error or "UserUnresolved"
+    try:
+        return await user.send(content), None
+    except Exception as e:
+        print("Digidad DM user.send error:")
+        traceback.print_exc()
+        return None, type(e).__name__
+
 _yt_token_cache = {"token": None, "expiry": 0.0}
 _yt_stats_cache = {"at": 0.0, "text": None}
 _yt_tables_ready = False
@@ -1775,9 +1869,7 @@ async def _yt_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await _get_digidad_user()
-        if user:
-            await user.send(relay[:2000])
+        await _send_digidad_dm(relay[:2000])
     except Exception:
         print("YouTube safety DM error:")
         traceback.print_exc()
@@ -2276,9 +2368,7 @@ async def _ig_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await _get_digidad_user()
-        if user:
-            await user.send(relay[:2000])
+        await _send_digidad_dm(relay[:2000])
     except Exception:
         print("Instagram safety DM error:")
         traceback.print_exc()
@@ -2815,9 +2905,7 @@ async def _fb_safety_relay(comment):
         f"**Comment:** {comment['text']}"
     )
     try:
-        user = await _get_digidad_user()
-        if user:
-            await user.send(relay[:2000])
+        await _send_digidad_dm(relay[:2000])
     except Exception:
         print("Facebook safety DM error:")
         traceback.print_exc()
@@ -3235,6 +3323,11 @@ async def fbautoreply(ctx, *, setting: str = None):
 # the shared account's own — through this same draft + approval
 # flow when an admin asks by hand (Fire Phoenix, 2026-12-03: no
 # dictation, Marvin writes his own replies).
+# DM delivery: Digidad's privacy blocks bot-initiated DMs
+# (user.send raises Forbidden), so approval + safety DMs are sent
+# into his EXISTING DM channel with Marvin — its ID is captured
+# from his own messages in on_message — with user.send kept only
+# as a fallback (see _send_digidad_dm).
 # ---------------------------------------------------------
 SELF_REPLY_PLATFORMS = {
     "youtube": {
@@ -3415,18 +3508,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "",
             "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
         ]
-        dm_message = None
-        dm_error_name = None
-        user = await _get_digidad_user()
-        if user is None:
-            dm_error_name = "UserUnresolved"
-        else:
-            try:
-                dm_message = await user.send("\n".join(lines)[:2000])
-            except Exception as e:
-                print("Self-reply approval DM error:")
-                traceback.print_exc()
-                dm_error_name = type(e).__name__
+        dm_message, dm_error_name = await _send_digidad_dm("\n".join(lines)[:2000])
         if dm_message is None:
             # No approval path — undo the pending record so the
             # comment falls back to the normal queue instead of
