@@ -1691,7 +1691,7 @@ async def _stored_digidad_dm_channel():
         traceback.print_exc()
         return None
 
-async def _send_digidad_dm(content):
+async def _send_digidad_dm(content, view=None):
     """Deliver one message to Digidad's DM and report how it went.
     His EXISTING DM channel with Marvin is tried FIRST — that is
     the route that works; user.send() is only the fallback, because
@@ -1700,12 +1700,14 @@ async def _send_digidad_dm(content):
     and None on success, or (None, the last failure's exception
     class name) when both routes fail, so callers keep their
     rollback / error-naming behaviour. Every failure logs its full
-    traceback, matching the 2026-12-03 DM-fix logging."""
+    traceback, matching the 2026-12-03 DM-fix logging. An optional
+    view is passed through untouched — the self-reply approval
+    fallback rides on it; the safety relays pass none."""
     last_error = None
     channel = await _stored_digidad_dm_channel()
     if channel is not None:
         try:
-            return await channel.send(content), None
+            return await channel.send(content, view=view), None
         except Exception as e:
             print("Digidad DM channel send error:")
             traceback.print_exc()
@@ -1714,7 +1716,7 @@ async def _send_digidad_dm(content):
     if user is None:
         return None, last_error or "UserUnresolved"
     try:
-        return await user.send(content), None
+        return await user.send(content, view=view), None
     except Exception as e:
         print("Digidad DM user.send error:")
         traceback.print_exc()
@@ -3328,9 +3330,11 @@ async def fbautoreply(ctx, *, setting: str = None):
 # NEW comment that PASSED the child-safety screen, he drafts a reply in his own
 # voice and shows it to Digidad first in the monitoring server's
 # #reply-approvals channel. Nothing posts until Digidad approves
-# it — ✅ posts Marvin's draft, ❌ skips it, and a plain-text
-# message from Digidad in that channel is posted instead, word for
-# word, as the reply to the newest pending comment. Flagged
+# it — the approval message carries real buttons (✅ Post it /
+# ❌ Skip it; buttons replaced reactions on 2026-12-03 at Fire
+# Phoenix's direction), and a plain-text message from Digidad in
+# that channel is posted instead, word for word, as the reply to
+# the newest pending comment. Flagged
 # comments NEVER enter this flow: the safety screen still runs
 # first and the emergency relay still owns them.
 # Per-platform kill switches: !ytautoreply / !igautoreply (admins).
@@ -3555,7 +3559,7 @@ async def _get_reply_approvals_channel():
             category=category,
             overwrites=overwrites,
             topic=("Marvin's draft comment replies wait here for Digidad's approval — "
-                   "✅ post it, ❌ skip it, or reply with different words."))
+                   "tap ✅ Post it or ❌ Skip it, or reply with different words."))
         _reply_approvals_channel_id = channel.id
         await _remember_reply_approvals_channel_id(channel.id)
         return channel
@@ -3564,12 +3568,31 @@ async def _get_reply_approvals_channel():
         traceback.print_exc()
     return None
 
-async def _send_reply_approval(content):
+def _self_reply_approval_view(row_id, disabled=False):
+    """The real Post it / Skip it buttons for one approval message
+    (Fire Phoenix, 2026-12-03: actual buttons, not reactions). The
+    pending row's ID rides in each button's custom_id; this view
+    object is only needed to attach the buttons at send time —
+    clicks are resolved from Postgres by on_interaction, so the
+    buttons keep working across bot restarts with no per-message
+    view registered in memory. `disabled` renders the settled
+    state stamped onto the message once Digidad has decided."""
+    view = View(timeout=None)
+    view.add_item(Button(
+        label="Post it", emoji="✅", style=discord.ButtonStyle.green,
+        custom_id=f"selfreply:approve:{row_id}", disabled=disabled))
+    view.add_item(Button(
+        label="Skip it", emoji="❌", style=discord.ButtonStyle.red,
+        custom_id=f"selfreply:skip:{row_id}", disabled=disabled))
+    return view
+
+async def _send_reply_approval(content, view=None):
     """Deliver one self-reply approval message and report how it
     went. Primary route: the #reply-approvals channel on the
     monitoring server (Fire Phoenix, 2026-12-03). Fallback: the
     Digidad DM helper, so a channel problem never loses an approval
-    entirely. Returns (message, channel_error_name, dm_error_name):
+    entirely. The approval buttons ride along on either route.
+    Returns (message, channel_error_name, dm_error_name):
     the sent discord.Message and two Nones on success; when both
     routes fail, (None, the channel leg's failure, the DM leg's
     failure) — each an exception class name, or "NoChannel" when
@@ -3580,14 +3603,14 @@ async def _send_reply_approval(content):
     channel = await _get_reply_approvals_channel()
     if channel is not None:
         try:
-            return await channel.send(content), None, None
+            return await channel.send(content, view=view), None, None
         except Exception as e:
             print("Reply approvals channel send error:")
             traceback.print_exc()
             channel_error_name = type(e).__name__
     else:
         channel_error_name = "NoChannel"
-    message, dm_error_name = await _send_digidad_dm(content)
+    message, dm_error_name = await _send_digidad_dm(content, view=view)
     if message is not None:
         return message, None, None
     return None, channel_error_name, dm_error_name
@@ -3714,9 +3737,10 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "His draft reply:",
             f"> {draft.replace(chr(10), ' ')}",
             "",
-            "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
+            "Tap **✅ Post it** to post it, **❌ Skip it** to skip it — or reply here with different words and I'll post those instead.",
         ]
-        dm_message, channel_error_name, dm_error_name = await _send_reply_approval("\n".join(lines)[:2000])
+        dm_message, channel_error_name, dm_error_name = await _send_reply_approval(
+            "\n".join(lines)[:2000], view=_self_reply_approval_view(row_id))
         if dm_message is None:
             # No approval path — undo the pending record so the
             # comment falls back to the normal queue instead of
@@ -3733,16 +3757,6 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             await conn.execute(
                 f"UPDATE {meta['table']} SET surfaced = TRUE WHERE comment_id = $1;",
                 comment_id)
-        for emoji in ("✅", "❌"):
-            try:
-                await dm_message.add_reaction(emoji)
-            except Exception:
-                # A missing reaction never undoes a delivered
-                # approval message — the pending record already stands
-                # and Digidad can still answer with words instead.
-                # Log it so the failure is visible, not silent.
-                print(f"Self-reply approval message reaction error ({emoji}):")
-                traceback.print_exc()
         return "queued"
     except Exception as e:
         print(f"Self-reply queue error: {e}")
@@ -3789,52 +3803,83 @@ async def _confirm_in_dm(channel, approval_message, text_out):
     except Exception as e:
         print(f"Self-reply DM confirm error: {e}")
 
-@bot.event
-async def on_raw_reaction_add(payload):
-    """Digidad approves or skips a pending self-reply by reacting on
-    its approval message in #reply-approvals: ✅ posts Marvin's
-    draft, ❌ skips it. Only Digidad's reactions on tracked
-    approval messages count."""
+async def _settle_approval_message(approval_message, row_id, outcome_line):
+    """Stamp the outcome onto a settled approval message and
+    disable its Post it / Skip it buttons, so #reply-approvals
+    keeps a readable record of what Digidad decided and a settled
+    draft cannot be tapped again. Best-effort: the pending record
+    is already updated by the time this runs."""
+    if approval_message is None:
+        return
     try:
-        if payload.user_id != DIGIDAD_USER_ID:
+        content = (approval_message.content or "")[:1900]
+        await approval_message.edit(
+            content=f"{content}\n\n{outcome_line}",
+            view=_self_reply_approval_view(row_id, disabled=True))
+    except Exception as e:
+        print(f"Self-reply approval settle error: {e}")
+
+@bot.event
+async def on_interaction(interaction):
+    """Digidad settles a pending self-reply by tapping the real
+    buttons on its approval message in #reply-approvals: "✅ Post
+    it" posts Marvin's draft, "❌ Skip it" skips it (Fire Phoenix,
+    2026-12-03: actual buttons, not reactions). Each button's
+    custom_id carries the pending row's ID and the row lives in
+    Postgres, so this client-level listener resolves clicks even
+    after a bot restart — no per-message view is registered in
+    memory. Only Digidad's clicks count; anyone else's is answered
+    ephemerally and changes nothing. Every click is acknowledged
+    so Discord never shows "interaction failed"."""
+    try:
+        data = interaction.data or {}
+        custom_id = data.get("custom_id") or ""
+        if not custom_id.startswith("selfreply:"):
             return
-        emoji = (payload.emoji.name or "").replace("\ufe0f", "")
-        if emoji not in ("✅", "❌"):
+        parts = custom_id.split(":")
+        if len(parts) != 3 or parts[1] not in ("approve", "skip"):
+            return
+        try:
+            pending_id = int(parts[2])
+        except ValueError:
+            return
+        if interaction.user.id != DIGIDAD_USER_ID:
+            await interaction.response.send_message(
+                "Only Digidad can approve replies.", ephemeral=True)
             return
         if not await _ensure_self_reply_tables():
+            await interaction.response.send_message(
+                "⚠️ My approval book is offline — no database connection.",
+                ephemeral=True)
             return
         async with DB_POOL.acquire() as conn:
             row = await conn.fetchrow(
-                """SELECT * FROM marvin_pending_replies
-                   WHERE dm_message_id = $1 AND status = 'pending';""",
-                payload.message_id)
-        if not row:
+                "SELECT * FROM marvin_pending_replies WHERE id = $1;",
+                pending_id)
+        if not row or row["status"] != "pending":
+            await interaction.response.send_message(
+                "That one's already handled.", ephemeral=True)
             return
         row = dict(row)
         meta = SELF_REPLY_PLATFORMS[row["platform"]]
-        channel = bot.get_channel(payload.channel_id)
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(payload.channel_id)
-            except Exception:
-                channel = None
-        approval_message = None
-        if channel is not None:
-            try:
-                approval_message = await channel.fetch_message(payload.message_id)
-            except Exception:
-                approval_message = None
-        if emoji == "❌":
+        # Acknowledge up front — the platform post below can take
+        # a few seconds, and Discord fails unanswered interactions.
+        await interaction.response.defer()
+        approval_message = interaction.message
+        channel = interaction.channel
+        if parts[1] == "skip":
             async with DB_POOL.acquire() as conn:
                 await conn.execute(
                     "UPDATE marvin_pending_replies SET status = 'skipped' WHERE id = $1;",
                     row["id"])
+            await _settle_approval_message(approval_message, row["id"], "❌ **Skipped**")
             await _confirm_in_dm(
                 channel, approval_message,
                 f"Skipped ❌ — no reply to {row['author']} on {meta['label']}.")
             return
         posted, reason = await _post_pending_reply(row, row["draft_text"], "posted")
         if posted:
+            await _settle_approval_message(approval_message, row["id"], "✅ **Posted**")
             await _confirm_in_dm(
                 channel, approval_message,
                 f"Posted ✅ — live on {meta['label']} under {row['author']}'s comment.")
@@ -3842,13 +3887,13 @@ async def on_raw_reaction_add(payload):
             await _confirm_in_dm(
                 channel, approval_message,
                 f"⚠️ That reply didn't post ({reason}) — it's still pending, "
-                "so react ✅ to retry or send different words.")
+                "so tap ✅ Post it to retry or send different words.")
     except Exception as e:
-        print(f"Self-reply reaction error: {e}")
+        print(f"Self-reply button error: {e}")
 
 async def _handle_digidad_pending_reply_text(message):
     """Digidad answered a pending reply in #reply-approvals with
-    plain words instead of a reaction: those exact words are posted
+    plain words instead of a button tap: those exact words are posted
     as the reply to the most recent pending comment. Returns True
     when the message was consumed as replacement wording, so
     on_message does not also treat it as an ordinary message."""
@@ -3875,7 +3920,7 @@ async def _handle_digidad_pending_reply_text(message):
     else:
         await message.reply(
             f"⚠️ Those words didn't post ({reason}) — the reply is still pending, "
-            "so react ✅ on my draft to retry or send the words again.")
+            "so tap ✅ Post it on my draft to retry or send the words again.")
     return True
 
 async def _autoreply_toggle(ctx, platform, setting):
