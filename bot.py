@@ -3209,6 +3209,11 @@ async def fbautoreply(ctx, *, setting: str = None):
 # comment. Flagged comments NEVER enter this flow: the safety
 # screen still runs first and the emergency relay still owns them.
 # Per-platform kill switches: !ytautoreply / !igautoreply (admins).
+# On-demand drafts: !ytdraft / !igdraft <comment_id> (admins) send
+# ANY stored comment — older ones the pollers already surfaced, and
+# the shared account's own — through this same draft + approval
+# flow when an admin asks by hand (Fire Phoenix, 2026-12-03: no
+# dictation, Marvin writes his own replies).
 # ---------------------------------------------------------
 SELF_REPLY_PLATFORMS = {
     "youtube": {
@@ -3331,30 +3336,39 @@ def _self_reply_draft_sync(platform, post_ref, author, text):
     return draft[:1000].strip()
 
 async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
-                                  author, text, is_self=False):
+                                  author, text, is_self=False, on_demand=False):
     """Self-reply entry point, called by all three comment pollers for
     every NEW comment that passed the safety screen. Drafts Marvin's
     reply, stores the pending record, and DMs it to Digidad for
     approval. Best-effort: any failure leaves the comment in the
     normal !ytcomments / !igcomments queue, exactly as before this
-    feature existed."""
+    feature existed.
+
+    Returns a short status string the pollers ignore: "queued",
+    "pending" (a draft is already waiting on Digidad), "handled" (a
+    draft for this comment was already posted or skipped),
+    "draft-failed", "dm-failed", "self", "off", "no-db" or "error".
+    With on_demand=True — the !ytdraft / !igdraft commands — the
+    self-author exclusion and the autoreply toggle are deliberately
+    skipped (an admin asking for a draft by hand is a deliberate
+    request), and the status tells the admin what happened."""
     try:
-        if is_self:
-            return
-        if not await _get_autoreply_enabled(platform):
-            return
+        if is_self and not on_demand:
+            return "self"
+        if not on_demand and not await _get_autoreply_enabled(platform):
+            return "off"
         if not await _ensure_self_reply_tables():
-            return
+            return "no-db"
         async with DB_POOL.acquire() as conn:
-            existing = await conn.fetchval(
-                "SELECT 1 FROM marvin_pending_replies WHERE platform = $1 AND comment_id = $2;",
+            existing = await conn.fetchrow(
+                "SELECT status FROM marvin_pending_replies WHERE platform = $1 AND comment_id = $2;",
                 platform, comment_id)
         if existing:
-            return
+            return "pending" if existing["status"] == "pending" else "handled"
         draft = await asyncio.to_thread(
             _self_reply_draft_sync, platform, post_ref, author, text)
         if not draft:
-            return
+            return "draft-failed"
         meta = SELF_REPLY_PLATFORMS[platform]
         async with DB_POOL.acquire() as conn:
             row_id = await conn.fetchval(
@@ -3365,7 +3379,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                    RETURNING id;""",
                 platform, comment_id, post_ref, post_link, author, text, draft)
         if row_id is None:
-            return
+            return "handled"
         lines = [
             "✍️ **Marvin drafted a reply — your call, Digidad**",
             f"{meta['emoji']} **{meta['label']}** · {post_ref}",
@@ -3393,7 +3407,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             async with DB_POOL.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM marvin_pending_replies WHERE id = $1;", row_id)
-            return
+            return "dm-failed"
         async with DB_POOL.acquire() as conn:
             await conn.execute(
                 "UPDATE marvin_pending_replies SET dm_message_id = $1 WHERE id = $2;",
@@ -3406,8 +3420,10 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
                 await dm_message.add_reaction(emoji)
             except Exception:
                 pass
+        return "queued"
     except Exception as e:
         print(f"Self-reply queue error: {e}")
+        return "error"
 
 async def _post_pending_reply(row, text, new_status):
     """Post `text` as the reply for one pending record through the
@@ -3568,6 +3584,84 @@ async def ytautoreply(ctx, *, setting: str = None):
 @bot.command(name="igautoreply")
 async def igautoreply(ctx, *, setting: str = None):
     await _autoreply_toggle(ctx, "instagram", setting)
+
+async def _draft_stored_comment(ctx, platform, comment_id):
+    """Shared body of !ytdraft / !igdraft: send one STORED comment
+    through the self-reply draft flow on demand, so Marvin writes his
+    own reply to comments the pollers never drafted — older comments
+    that already surfaced in the normal queue, and comments from the
+    shared account itself (the pollers skip those as self-authored;
+    an admin asking by hand is deliberate — on Instagram those are
+    Digidad talking from the joint account, not Marvin). Flagged
+    comments are refused outright: they belong to the safety relay
+    only, never to the draft flow."""
+    meta = SELF_REPLY_PLATFORMS[platform]
+    cmd = "ytdraft" if platform == "youtube" else "igdraft"
+    if not comment_id:
+        await ctx.send(
+            f"✍️ Usage: `!{cmd} <comment_id>` — Marvin drafts his own reply to a "
+            f"stored {meta['label']} comment and sends it to Digidad for approval.")
+        return
+    comment_id = comment_id.strip().strip("`").strip()
+    ensure = _ensure_youtube_tables if platform == "youtube" else _ensure_instagram_tables
+    if not await ensure():
+        await ctx.send(f"✍️ My {meta['label']} comment inbox is offline — no database connection.")
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT * FROM {meta['table']} WHERE comment_id = $1;", comment_id)
+    except Exception as e:
+        print(f"{cmd} lookup error: {e}")
+        await ctx.send("✍️ The lookup glitched — see the console, Digidad. Nothing was drafted.")
+        return
+    if not row:
+        await ctx.send(f"✍️ I don't have a stored {meta['label']} comment with ID `{comment_id}`.")
+        return
+    if row["safety_flag"]:
+        await ctx.send(
+            "🚨 That comment is safety-flagged — flagged comments never get drafts. "
+            "It stays with the safety relay only.")
+        return
+    if platform == "youtube":
+        post_ref = row["video_title"]
+        post_link = (f"https://www.youtube.com/watch?v={row['video_id']}"
+                     if row["video_id"] else None)
+    else:
+        post_ref = row["media_caption"]
+        post_link = None
+        if row["media_id"]:
+            media = await _ig_api_get(row["media_id"], {"fields": "permalink"})
+            post_link = (media or {}).get("permalink")
+    status = await _maybe_queue_self_reply(
+        platform, comment_id, post_ref, post_link,
+        row["author"], row["text"], on_demand=True)
+    if status == "queued":
+        await ctx.send(
+            f"✍️✅ **Draft created** — Marvin's own reply to {row['author']} on "
+            f"{meta['label']} is in Digidad's DM, waiting on his ✅ / ❌.")
+    elif status == "pending":
+        await ctx.send("✍️ A draft for that comment is already waiting on Digidad in his DM.")
+    elif status == "handled":
+        await ctx.send("✍️ Marvin already handled that comment — its draft was posted or skipped, so no new draft was made.")
+    elif status == "draft-failed":
+        await ctx.send("✍️ Marvin couldn't draft a reply just now — nothing was stored. Try again in a bit.")
+    elif status == "dm-failed":
+        await ctx.send("✍️ The draft was written but the approval DM didn't go through — nothing was stored, so the comment stays in the normal queue.")
+    else:
+        await ctx.send("✍️ That draft didn't happen — the self-reply plumbing glitched. Nothing was stored.")
+
+@bot.command(name="ytdraft")
+async def ytdraft(ctx, *, comment_id: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    await _draft_stored_comment(ctx, "youtube", comment_id)
+
+@bot.command(name="igdraft")
+async def igdraft(ctx, *, comment_id: str = None):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    await _draft_stored_comment(ctx, "instagram", comment_id)
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
