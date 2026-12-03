@@ -77,6 +77,7 @@ ALLOWED_CHANNELS = [
     1562470310861738234,  # 22
     1567651997144850454,  # 23 (Multi-speaker room)
     1570824541524201493,  # 24 (The Listening Place — Marvin & Phoenix private channel)
+    1578110897812017432,  # 25 (#reply-approvals on the monitoring server — Cody created and whitelisted it 2026-12-03)
     ]
 
 # Channels that enforce strict multi-speaker room rules (Whitelists & Quiet Timers)
@@ -3406,6 +3407,11 @@ async def _ensure_self_reply_tables():
 
 REPLY_APPROVALS_CHANNEL_NAME = "reply-approvals"
 REPLY_APPROVALS_CHANNEL_KEY = "reply_approvals_channel_id"
+# The #reply-approvals channel Cody created himself on the
+# monitoring server (Fire Phoenix, 2026-12-03). It always wins
+# resolution: a channel the bot created on an earlier attempt, or
+# a stale persisted ID, must never shadow it.
+REPLY_APPROVALS_PREFERRED_CHANNEL_ID = 1578110897812017432
 _reply_approvals_channel_id = None
 
 async def _remember_reply_approvals_channel_id(channel_id):
@@ -3453,9 +3459,11 @@ async def _stored_reply_approvals_channel_id():
 async def _get_reply_approvals_channel():
     """Resolve the private #reply-approvals channel on the
     monitoring server, creating it when missing (Fire Phoenix,
-    2026-12-03 — approvals moved out of DMs). Lookup order: the
-    in-memory cache, the ID persisted in settings, a by-name scan
-    of the guild. Creation lands in the same category as
+    2026-12-03 — approvals moved out of DMs). Lookup order: Cody's
+    own channel by its explicit ID first (he created and
+    whitelisted it, so it always wins), then the in-memory cache,
+    the ID persisted in settings, and a by-name scan of the
+    guild. Creation lands in the same category as
     #phoenix-requests when that is resolvable (the MONITORING
     category, then #marvin-activity's category — the fallbacks the
     #phoenix-requests helper uses) and carries private overwrites:
@@ -3467,6 +3475,22 @@ async def _get_reply_approvals_channel():
     guild = bot.get_guild(MONITORING_GUILD_ID)
     if guild is None:
         return None
+    # Cody's own #reply-approvals channel first, by explicit ID —
+    # it wins over the cache, the persisted ID and any by-name
+    # match, and resolving it re-persists its ID so a stale or
+    # bot-created entry can never shadow it again.
+    preferred = guild.get_channel(REPLY_APPROVALS_PREFERRED_CHANNEL_ID)
+    if preferred is None:
+        try:
+            preferred = await bot.fetch_channel(REPLY_APPROVALS_PREFERRED_CHANNEL_ID)
+        except Exception:
+            preferred = None
+    if (preferred is not None and isinstance(preferred, discord.TextChannel)
+            and preferred.guild.id == MONITORING_GUILD_ID):
+        if _reply_approvals_channel_id != preferred.id:
+            _reply_approvals_channel_id = preferred.id
+            await _remember_reply_approvals_channel_id(preferred.id)
+        return preferred
     if _reply_approvals_channel_id:
         channel = guild.get_channel(_reply_approvals_channel_id)
         if channel is not None:
@@ -3545,24 +3569,28 @@ async def _send_reply_approval(content):
     went. Primary route: the #reply-approvals channel on the
     monitoring server (Fire Phoenix, 2026-12-03). Fallback: the
     Digidad DM helper, so a channel problem never loses an approval
-    entirely. Returns (message, error_name) exactly like
-    _send_digidad_dm: the sent discord.Message and None on success,
-    or (None, the last failure's exception class name) when both
-    routes fail, so callers keep their rollback / error-naming
-    behaviour."""
-    last_error = None
+    entirely. Returns (message, channel_error_name, dm_error_name):
+    the sent discord.Message and two Nones on success; when both
+    routes fail, (None, the channel leg's failure, the DM leg's
+    failure) — each an exception class name, or "NoChannel" when
+    the approvals channel could not be resolved at all — so the
+    failure reply can name BOTH legs instead of just the last
+    one."""
+    channel_error_name = None
     channel = await _get_reply_approvals_channel()
     if channel is not None:
         try:
-            return await channel.send(content), None
+            return await channel.send(content), None, None
         except Exception as e:
             print("Reply approvals channel send error:")
             traceback.print_exc()
-            last_error = type(e).__name__
+            channel_error_name = type(e).__name__
+    else:
+        channel_error_name = "NoChannel"
     message, dm_error_name = await _send_digidad_dm(content)
     if message is not None:
-        return message, None
-    return None, last_error or dm_error_name
+        return message, None, None
+    return None, channel_error_name, dm_error_name
 
 async def _get_autoreply_enabled(platform):
     """Self-reply toggle for one platform. Defaults to ON (Digidad
@@ -3640,7 +3668,8 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
     Returns a short status string the pollers ignore: "queued",
     "pending" (a draft is already waiting on Digidad), "handled" (a
     draft for this comment was already posted or skipped),
-    "draft-failed", "dm-failed:<ErrorClass>", "self", "off", "no-db" or "error".
+    "draft-failed", "dm-failed:<ChannelError>/<DMError>" (the two
+    approval legs' error classes), "self", "off", "no-db" or "error".
     With on_demand=True — the !ytdraft / !igdraft commands — the
     self-author exclusion and the autoreply toggle are deliberately
     skipped (an admin asking for a draft by hand is a deliberate
@@ -3687,7 +3716,7 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             "",
             "React ✅ to post it, ❌ to skip it — or reply here with different words and I'll post those instead.",
         ]
-        dm_message, dm_error_name = await _send_reply_approval("\n".join(lines)[:2000])
+        dm_message, channel_error_name, dm_error_name = await _send_reply_approval("\n".join(lines)[:2000])
         if dm_message is None:
             # No approval path — undo the pending record so the
             # comment falls back to the normal queue instead of
@@ -3695,7 +3724,8 @@ async def _maybe_queue_self_reply(platform, comment_id, post_ref, post_link,
             async with DB_POOL.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM marvin_pending_replies WHERE id = $1;", row_id)
-            return f"dm-failed:{dm_error_name}" if dm_error_name else "dm-failed"
+            legs = "/".join(name for name in (channel_error_name, dm_error_name) if name)
+            return f"dm-failed:{legs}" if legs else "dm-failed"
         async with DB_POOL.acquire() as conn:
             await conn.execute(
                 "UPDATE marvin_pending_replies SET dm_message_id = $1 WHERE id = $2;",
@@ -3944,7 +3974,13 @@ async def _draft_stored_comment(ctx, platform, comment_id):
         await ctx.send("✍️ Marvin couldn't draft a reply just now — nothing was stored. Try again in a bit.")
     elif status.startswith("dm-failed"):
         detail = status.split(":", 1)[1] if ":" in status else ""
-        note = f" (Discord error: {detail})" if detail else ""
+        legs = [part for part in detail.split("/") if part]
+        if len(legs) >= 2:
+            note = f" (Discord errors: approvals channel — {legs[0]}; DM — {legs[1]})"
+        elif legs:
+            note = f" (Discord error: {legs[0]})"
+        else:
+            note = ""
         await ctx.send(f"✍️ The draft was written but the approval message didn't go through{note} — nothing was stored, so the comment stays in the normal queue.")
     else:
         await ctx.send("✍️ That draft didn't happen — the self-reply plumbing glitched. Nothing was stored.")
