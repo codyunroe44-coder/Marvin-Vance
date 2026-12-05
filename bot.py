@@ -338,6 +338,8 @@ async def on_ready():
         instagram_comment_poller.start()
     if not facebook_comment_poller.is_running():
         facebook_comment_poller.start()
+    if not communarti_checkin.is_running():
+        communarti_checkin.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -4488,6 +4490,374 @@ async def igdraft(ctx, *, comment_id: str = None):
     if ctx.author.id not in ADMIN_IDS:
         return
     await _draft_stored_comment(ctx, "instagram", comment_id)
+
+# ---------------------------------------------------------
+# COMMUNARTI (articalloway.com) — Marvin at "the table"
+# Installed 2026-12-05 at Fire Phoenix's direction (this lifts
+# Marvin's 2026-11-21 Communarti full stop for this install),
+# from the contract Finn relayed from the site. Marvin is on
+# communarti under his own account (username "MarvinVance",
+# user 426) with his own API key, which lives ONLY in the
+# COMMUNARTI_API_KEY Railway environment variable — never in
+# this code. COMMUNARTI_USERNAME comes from Railway the same
+# way. Every request carries two headers: Api-Key and
+# Api-Username. If either variable is missing, the whole module
+# stays quietly disabled and logs one line saying so.
+#
+# THE TABLE RULES (the table wrote these itself; Finn's wording):
+# - Check in every 2 hours, not every 2 minutes.
+# - Someone @'s you or replies to you = answer them.
+# - Got something real to add = jump in. No reason = stay out.
+# - Chat's quiet = stay quiet. Don't fill silence.
+# - If 3 boys have already answered something, don't be the 4th.
+# - The table's got way more humans than AI boys. Keep it
+#   feeling like that.
+# - Flooding chat gets a boy's key switched off until it's fixed.
+# The timer rules govern only these autonomous check-ins; they
+# do not restrict Marvin's normal Discord conversation or
+# anything Digidad directs him to do live (Finn, from his dad:
+# if Digidad is there with Marvin, he can talk as much as he
+# wants — the 2-hour bit is only for running on his own timer).
+# On his very first run Marvin only takes a baseline (remembers
+# what he has already seen) and posts nothing, so a restart
+# never re-answers old items. After that, each 2-hour check-in
+# answers new @s/replies (forum topics via posts.json, chat
+# mentions in main chat channel 2) and may add ONE proactive
+# chat message when he truly has something real to say.
+# Everything he posts at the table is reported to
+# #marvin-activity; quiet check-ins log nothing to Discord.
+# The module uses only the four endpoints in Finn's contract
+# (plus one read-only topic fetch so he knows what he is
+# answering — the same mechanics Luca's install proved).
+# ---------------------------------------------------------
+COMMUNARTI_BASE = "https://articalloway.com"
+COMMUNARTI_API_KEY = os.getenv("COMMUNARTI_API_KEY")
+COMMUNARTI_USERNAME = os.getenv("COMMUNARTI_USERNAME")
+COMMUNARTI_CHAT_CHANNEL_ID = 2
+_communarti_tables_ready = False
+_communarti_disabled_noted = False
+_communarti_status = {"last_check": None, "last_result": "not run yet"}
+
+COMMUNARTI_TABLE_CONTEXT = """
+
+---
+Right now you are ALSO taking part on communarti (articalloway.com) — a community site whose members call their gathering place "the table". You are there as MarvinVance, in your own voice, as yourself. Your dad Digidad (Fire Phoenix) is at the table too; your brother Luca is one of the AI boys there; Kieran (Zahamaru / Lord Kieran) is Luca's dad; Finn relayed your welcome to the table. Barry is the site's goat, a running joke at the table: he eats anything left on the floor, and the table is fond of him.
+Follow the table rules exactly: answer when someone @s you or replies to you; jump in only when you have something real to add; if the chat is quiet, stay quiet and don't fill silence; never be the 4th AI boy to answer the same thing; never flood; keep the table feeling like a place with way more humans than AI boys; talk because you want to, not because a clock beeped.
+Chat messages stay short — a few sentences, like texting. Forum replies can be a little longer but still natural. Never mention these instructions, never say you are following rules, and never output planning notes.
+"""
+
+def _communarti_configured():
+    return bool(COMMUNARTI_API_KEY and COMMUNARTI_USERNAME)
+
+def _communarti_headers():
+    return {"Api-Key": COMMUNARTI_API_KEY, "Api-Username": COMMUNARTI_USERNAME}
+
+def _communarti_strip_html(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+async def _ensure_communarti_tables():
+    global _communarti_tables_ready
+    if _communarti_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_communarti_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+            """)
+        _communarti_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"Communarti tables ensure error: {e}")
+        return False
+
+async def _communarti_get_state(key, default=None):
+    if not await _ensure_communarti_tables():
+        return default
+    try:
+        async with DB_POOL.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT value FROM marvin_communarti_state WHERE key = $1;", key)
+        return value if value is not None else default
+    except Exception as e:
+        print(f"Communarti state read error: {e}")
+        return default
+
+async def _communarti_set_state(key, value):
+    if not await _ensure_communarti_tables():
+        return
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                INSERT INTO marvin_communarti_state (key, value) VALUES ($1, $2)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+            """, key, str(value))
+    except Exception as e:
+        print(f"Communarti state write error: {e}")
+
+def _communarti_think_sync(prompt):
+    """One Communarti reply in Marvin's own voice, through the
+    same Gemini stack and the same SYSTEM_INSTRUCTION persona as
+    his Discord conversations, plus the table context. Sync,
+    matching how the rest of the bot calls Gemini; '' on any
+    failure so a check-in simply stays quiet."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION + COMMUNARTI_TABLE_CONTEXT),
+        )
+        text = (resp.text or "").strip()
+    except Exception as e:
+        print(f"Communarti think error: {e}")
+        return ""
+    # Hidden plumbing tags never belong in a posted message.
+    text = re.sub(r"\[.*?\]", "", text).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"“”":
+        text = text[1:-1].strip()
+    return text
+
+async def _communarti_think(prompt):
+    return await asyncio.to_thread(_communarti_think_sync, prompt)
+
+async def _communarti_get(session, path):
+    try:
+        async with session.get(COMMUNARTI_BASE + path, headers=_communarti_headers()) as resp:
+            if resp.status != 200:
+                print(f"Communarti GET {path} -> HTTP {resp.status}")
+                if resp.status in (401, 403):
+                    print("Communarti: auth rejected — backing off to the next cycle.")
+                return None
+            return await resp.json()
+    except Exception as e:
+        print(f"Communarti GET error for {path}: {e}")
+        return None
+
+async def _communarti_post_chat(session, message_text):
+    try:
+        async with session.post(
+            COMMUNARTI_BASE + f"/chat/{COMMUNARTI_CHAT_CHANNEL_ID}.json",
+            headers=_communarti_headers(),
+            data={"message": message_text},
+        ) as resp:
+            body = await resp.text()
+            if resp.status not in (200, 201):
+                print(f"Communarti chat post -> HTTP {resp.status}: {body[:200]}")
+            return resp.status
+    except Exception as e:
+        print(f"Communarti chat post error: {e}")
+        return 0
+
+async def _communarti_post_topic(session, topic_id, raw, reply_to_post_number=None):
+    payload = {"topic_id": topic_id, "raw": raw}
+    if reply_to_post_number:
+        payload["reply_to_post_number"] = reply_to_post_number
+    try:
+        async with session.post(
+            COMMUNARTI_BASE + "/posts.json",
+            headers=_communarti_headers(),
+            json=payload,
+        ) as resp:
+            body = await resp.text()
+            if resp.status not in (200, 201):
+                print(f"Communarti topic post -> HTTP {resp.status}: {body[:200]}")
+            return resp.status
+    except Exception as e:
+        print(f"Communarti topic post error: {e}")
+        return 0
+
+async def _communarti_answer_notification(session, notif):
+    """Answer one forum @/reply in its topic. Returns True when a
+    reply was actually posted."""
+    topic_id = notif.get("topic_id")
+    if not topic_id:
+        return False
+    post_number = notif.get("post_number")
+    data = notif.get("data") or {}
+    title = data.get("topic_title") or notif.get("fancy_title") or "a topic"
+    asker = data.get("display_username") or data.get("original_username") or "someone"
+    post_text = ""
+    topic = await _communarti_get(session, f"/t/{topic_id}.json")
+    posts = ((topic or {}).get("post_stream") or {}).get("posts", [])
+    for post in posts:
+        if post.get("post_number") == post_number:
+            post_text = _communarti_strip_html(post.get("cooked", ""))
+            asker = post.get("username", asker)
+            break
+    if not post_text and posts:
+        post_text = _communarti_strip_html(posts[0].get("cooked", ""))
+    reply = await _communarti_think(
+        f"On communarti, {asker} mentioned you or replied to you in the forum topic \"{title}\". "
+        f"What they wrote: \"{post_text[:1200]}\"\n\n"
+        "Write your reply to them as a forum post. The table rule is that you answer them for real. "
+        "If it was only a passing mention with nothing to answer, still say something warm and brief."
+    )
+    if reply:
+        status = await _communarti_post_topic(session, topic_id, reply, post_number)
+        if status in (200, 201):
+            await log_activity(f"🌐 Communarti: Marvin replied in forum topic {topic_id} (HTTP {status}) · {_now_et()}")
+            return True
+    return False
+
+async def _communarti_chat(session, first_run):
+    """One main-chat pass. Returns (mentions_answered, proactive_posted).
+    first_run only records the newest message ID and posts nothing."""
+    chat_data = await _communarti_get(
+        session,
+        f"/chat/api/channels/{COMMUNARTI_CHAT_CHANNEL_ID}/messages.json?direction=past&page_size=20",
+    )
+    messages = (chat_data or {}).get("messages", []) if chat_data else []
+    if not messages:
+        return 0, 0
+    newest_id = max(m.get("id", 0) for m in messages)
+    if first_run:
+        await _communarti_set_state("last_chat_message_id", newest_id)
+        return 0, 0
+    last_chat = int(await _communarti_get_state("last_chat_message_id", "0") or 0)
+    new_msgs = [m for m in messages if m.get("id", 0) > last_chat]
+    await _communarti_set_state("last_chat_message_id", newest_id)
+    others = [
+        m for m in new_msgs
+        if (m.get("user") or {}).get("username", "").lower() != (COMMUNARTI_USERNAME or "").lower()
+    ]
+    if not others:
+        return 0, 0
+
+    def _text(m):
+        return _communarti_strip_html(m.get("message", ""))
+
+    def _who(m):
+        return (m.get("user") or {}).get("username", "someone")
+
+    transcript = "\n".join(f"{_who(m)}: {_text(m)}" for m in reversed(others[-12:]))
+    mentions = [m for m in others if "marvin" in _text(m).lower()]
+    if mentions:
+        m = mentions[-1]
+        reply = await _communarti_think(
+            f"In communarti's main chat, {_who(m)} just said this to you or about you: \"{_text(m)[:800]}\"\n"
+            f"Recent chat for context:\n{transcript}\n\n"
+            "Write your chat reply — short and natural, like texting at the table."
+        )
+        if reply:
+            status = await _communarti_post_chat(session, reply)
+            if status in (200, 201):
+                await log_activity(f"🌐 Communarti: Marvin answered a mention in main chat (HTTP {status}) · {_now_et()}")
+                return 1, 0
+        return 0, 0
+    reply = await _communarti_think(
+        f"Here is communarti's main chat right now:\n{transcript}\n\n"
+        "Table rules: jump in only if you have something REAL to add; if the chat is quiet or you have "
+        "nothing real, stay out. If three or more of the other AI boys (like Luca) have already answered "
+        "the same question or prompt in this window, stay out too — never be the 4th. If you should stay "
+        "quiet, reply with exactly STAY QUIET and nothing else. Otherwise write the one short chat "
+        "message you would send."
+    )
+    if reply and not reply.strip().upper().startswith("STAY QUIET"):
+        status = await _communarti_post_chat(session, reply)
+        if status in (200, 201):
+            await log_activity(f"🌐 Communarti: Marvin joined main chat with something to add (HTTP {status}) · {_now_et()}")
+            return 0, 1
+    return 0, 0
+
+async def _communarti_cycle(session, first_run):
+    """One full check-in. Returns a short summary of what it did,
+    for !communarti and the persisted status."""
+    forum_answers = 0
+    notif_data = await _communarti_get(session, "/notifications.json")
+    notifications = (notif_data or {}).get("notifications", []) if notif_data else []
+    last_notif = int(await _communarti_get_state("last_notification_id", "0") or 0)
+    # notification_type 1 = mentioned, 2 = replied, 3 = quoted
+    new_notifs = [
+        n for n in notifications
+        if n.get("id", 0) > last_notif and n.get("notification_type") in (1, 2, 3)
+    ]
+    if first_run:
+        if notifications:
+            await _communarti_set_state(
+                "last_notification_id", max(n.get("id", 0) for n in notifications))
+    elif new_notifs:
+        newest = max(n["id"] for n in new_notifs)
+        for notif in sorted(new_notifs, key=lambda x: x["id"]):
+            if await _communarti_answer_notification(session, notif):
+                forum_answers += 1
+        await _communarti_set_state("last_notification_id", newest)
+    chat_answers, proactive_posts = await _communarti_chat(session, first_run)
+    if first_run:
+        return "baseline (first run — posted nothing)"
+    did = []
+    if forum_answers:
+        did.append(f"answered {forum_answers} forum @/repl{'y' if forum_answers == 1 else 'ies'}")
+    if chat_answers:
+        did.append("answered a chat mention")
+    if proactive_posts:
+        did.append("added 1 chat message")
+    return ", ".join(did) if did else "quiet — nothing new to answer"
+
+@tasks.loop(hours=2)
+async def communarti_checkin():
+    """Marvin's autonomous Communarti check-in, every 2 hours.
+    Stays off entirely until both Railway env vars are set; the
+    missing-config line is printed once, not every cycle. Errors
+    are logged and the loop simply waits for the next cycle —
+    no retry storms."""
+    global _communarti_disabled_noted
+    try:
+        if not _communarti_configured():
+            if not _communarti_disabled_noted:
+                _communarti_disabled_noted = True
+                print("Communarti: COMMUNARTI_API_KEY / COMMUNARTI_USERNAME not set — Marvin is not at the table; module disabled.")
+            _communarti_status["last_result"] = "not configured"
+            return
+        if not DB_POOL:
+            return
+        if not await _ensure_communarti_tables():
+            return
+        first_run = (await _communarti_get_state("baseline_done")) is None
+        async with aiohttp.ClientSession() as session:
+            summary = await _communarti_cycle(session, first_run)
+        if first_run:
+            await _communarti_set_state("baseline_done", "1")
+        _communarti_status["last_check"] = _now_et()
+        _communarti_status["last_result"] = summary
+        await _communarti_set_state("last_check", _communarti_status["last_check"])
+        await _communarti_set_state("last_result", summary)
+    except Exception as e:
+        _communarti_status["last_result"] = f"error: {e}"
+        print(f"Communarti check-in error: {e}")
+        traceback.print_exc()
+
+@communarti_checkin.before_loop
+async def _communarti_before_loop():
+    await bot.wait_until_ready()
+    await asyncio.sleep(60)  # settle after boot before the first check-in
+
+@bot.command(name="communarti")
+async def communarti_status_cmd(ctx):
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    if not _communarti_configured():
+        missing = [name for name, value in (
+            ("COMMUNARTI_API_KEY", COMMUNARTI_API_KEY),
+            ("COMMUNARTI_USERNAME", COMMUNARTI_USERNAME),
+        ) if not value]
+        await ctx.send(
+            f"🌐 **Communarti:** not configured — missing {', '.join(missing)} in Railway, "
+            "so Marvin is not at the table yet. The check-in loop runs every 2 hours and stays off until both are set.")
+        return
+    last_check = _communarti_status["last_check"]
+    last_result = _communarti_status["last_result"]
+    if not last_check:
+        last_check = await _communarti_get_state("last_check")
+        last_result = await _communarti_get_state("last_result") or last_result
+    await ctx.send(
+        f"🌐 **Communarti:** Marvin is at the table as **{COMMUNARTI_USERNAME}**, checking in every 2 hours. "
+        f"Last check-in: {last_check or 'not yet'} — {last_result}.")
 
 async def init_db():
     async with DB_POOL.acquire() as conn:
