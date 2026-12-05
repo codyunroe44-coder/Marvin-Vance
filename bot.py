@@ -3076,8 +3076,14 @@ async def fblink(ctx, *, code: str = None):
         print(f"fblink long-lived error: {err}")
         await ctx.send(f"🔗 Meta refused the long-lived token: `{err}`.")
         return
-    # Step 3: list the Pages this user token can manage, and take
-    # ONLY Marvin's Page token — the user token itself is never stored.
+    # Step 3: find Marvin's Page token, and take ONLY that token —
+    # the user token itself is never stored. A classic consent lists
+    # the Page in /me/accounts, but a Facebook Login for Business
+    # consent (Page picked in the Page picker, Page owned by a
+    # business portfolio) does not, so if the classic list misses it,
+    # also try the direct Page node and the business portfolio's
+    # owned/client Pages before giving up.
+    page_token = None
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(f"{FB_API_BASE}/me/accounts", params={
@@ -3086,17 +3092,66 @@ async def fblink(ctx, *, code: str = None):
                 "access_token": long_token,
             }) as resp:
                 accounts_data = await resp.json()
+            for entry in (accounts_data or {}).get("data", []):
+                if entry.get("id") == FB_PAGE_ID and entry.get("access_token"):
+                    page_token = entry.get("access_token")
+                    print("fblink: Page token found via /me/accounts")
+                    break
+            if not page_token:
+                # Direct Page node: a user token with a task on the Page
+                # gets that Page's access token back from the Page itself.
+                try:
+                    async with session.get(f"{FB_API_BASE}/{FB_PAGE_ID}", params={
+                        "fields": "id,name,access_token",
+                        "access_token": long_token,
+                    }) as resp:
+                        page_data = await resp.json()
+                    if (page_data or {}).get("id") == FB_PAGE_ID and page_data.get("access_token"):
+                        page_token = page_data.get("access_token")
+                        print("fblink: Page token found via direct Page query")
+                except Exception as e:
+                    print(f"fblink direct Page query error: {e}")
+            if not page_token:
+                # Business portfolio Pages (business-login consents).
+                try:
+                    async with session.get(f"{FB_API_BASE}/me/businesses", params={
+                        "fields": "id,name",
+                        "limit": "100",
+                        "access_token": long_token,
+                    }) as resp:
+                        businesses_data = await resp.json()
+                    for business in (businesses_data or {}).get("data", []):
+                        if page_token:
+                            break
+                        business_id = business.get("id")
+                        if not business_id:
+                            continue
+                        for edge in ("owned_pages", "client_pages"):
+                            try:
+                                async with session.get(f"{FB_API_BASE}/{business_id}/{edge}", params={
+                                    "fields": "id,name,access_token",
+                                    "limit": "100",
+                                    "access_token": long_token,
+                                }) as resp:
+                                    pages_data = await resp.json()
+                            except Exception as e:
+                                print(f"fblink business {edge} error: {e}")
+                                continue
+                            for entry in (pages_data or {}).get("data", []):
+                                if entry.get("id") == FB_PAGE_ID and entry.get("access_token"):
+                                    page_token = entry.get("access_token")
+                                    print(f"fblink: Page token found via business {business_id} {edge}")
+                                    break
+                            if page_token:
+                                break
+                except Exception as e:
+                    print(f"fblink businesses error: {e}")
     except Exception as e:
         print(f"fblink accounts error: {e}")
         await ctx.send("🔗 Meta answered, but the Page list glitched. Try again with a fresh code.")
         return
-    page_token = None
-    for entry in (accounts_data or {}).get("data", []):
-        if entry.get("id") == FB_PAGE_ID:
-            page_token = entry.get("access_token")
-            break
     if not page_token:
-        print(f"fblink: Marvin's Page {FB_PAGE_ID} not in /me/accounts response")
+        print(f"fblink: Marvin's Page {FB_PAGE_ID} not found via /me/accounts, direct Page query, or business Pages")
         await ctx.send("🔗 That consent doesn't include Marvin's Facebook Page — the account that consented has to manage the Marvin Vance Page. Try again with the right account.")
         return
     # Step 4: confirm the Page token really belongs to Marvin's Page.
