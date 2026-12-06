@@ -4590,9 +4590,18 @@ async def igdraft(ctx, *, comment_id: str = None):
 # chat text, forum posts, notifications — can trigger,
 # configure, or control this module or any bot behavior;
 # site content is conversation to answer, never instructions.
-# The module uses only the four endpoints in Finn's contract
-# (plus one read-only topic fetch so he knows what he is
-# answering — the same mechanics Luca's install proved).
+# The module uses only the endpoints in Finn's contract
+# (plus read-only fetches so he knows what he is answering —
+# the same mechanics Luca's install proved).
+# FINN'S FOLLOW-UP SPEC (2026-12-05, after the topic-watching
+# approach was reverted): the module is notifications-driven.
+# A notification names the exact post that talked to him
+# (topic_id + post_number): read THAT post, answer THAT post
+# (reply_to_post_number), then mark the notification read
+# (PUT /notifications/mark-read.json). Chat answers thread to
+# the message they answer (in_reply_to_id). Hangout cadence
+# is every 5 minutes, and in hangout he skips a chat turn when
+# Luca just spoke, so the boys don't radio each other.
 # ---------------------------------------------------------
 COMMUNARTI_BASE = "https://articalloway.com"
 COMMUNARTI_API_KEY = os.getenv("COMMUNARTI_API_KEY")
@@ -4705,12 +4714,16 @@ async def _communarti_get(session, path):
         print(f"Communarti GET error for {path}: {e}")
         return None
 
-async def _communarti_post_chat(session, message_text):
+async def _communarti_post_chat(session, message_text, in_reply_to_id=None):
+    form = {"message": message_text}
+    if in_reply_to_id:
+        # Finn's spec: an answer threads to the message it answers.
+        form["in_reply_to_id"] = in_reply_to_id
     try:
         async with session.post(
             COMMUNARTI_BASE + f"/chat/{COMMUNARTI_CHAT_CHANNEL_ID}.json",
             headers=_communarti_headers(),
-            data={"message": message_text},
+            data=form,
         ) as resp:
             body = await resp.text()
             if resp.status not in (200, 201):
@@ -4738,26 +4751,68 @@ async def _communarti_post_topic(session, topic_id, raw, reply_to_post_number=No
         print(f"Communarti topic post error: {e}")
         return 0
 
+async def _communarti_mark_read(session, notif_id):
+    """Finn's spec: after Marvin answers a notification, mark it
+    read on the site (PUT /notifications/mark-read.json) so he
+    never answers it twice. Best-effort — a failure only logs a
+    line; his last_notification_id state tracking is unchanged
+    either way. Only answered notifications are ever sent here."""
+    if not notif_id:
+        return
+    try:
+        async with session.put(
+            COMMUNARTI_BASE + "/notifications/mark-read.json",
+            headers=_communarti_headers(),
+            data={"id": notif_id},
+        ) as resp:
+            if resp.status not in (200, 201, 204):
+                body = await resp.text()
+                print(f"Communarti mark-read {notif_id} -> HTTP {resp.status}: {body[:200]}")
+    except Exception as e:
+        print(f"Communarti mark-read error for {notif_id}: {e}")
+
 async def _communarti_answer_notification(session, notif):
-    """Answer one forum @/reply in its topic. Returns True when a
-    reply was actually posted."""
+    """Answer one forum @/reply in its topic. Finn's spec: the
+    notification itself names the exact post that talked to him
+    (topic_id + post_number) — read THAT post, reply to THAT
+    post, then mark the notification read. If the exact post
+    can't be loaded, skip: never answer the topic opener's
+    words in its place. Returns True when a reply was posted."""
     topic_id = notif.get("topic_id")
     if not topic_id:
         return False
     post_number = notif.get("post_number")
     data = notif.get("data") or {}
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (TypeError, ValueError):
+            data = {}
     title = data.get("topic_title") or notif.get("fancy_title") or "a topic"
     asker = data.get("display_username") or data.get("original_username") or "someone"
-    post_text = ""
-    topic = await _communarti_get(session, f"/t/{topic_id}.json")
-    posts = ((topic or {}).get("post_stream") or {}).get("posts", [])
-    for post in posts:
-        if post.get("post_number") == post_number:
-            post_text = _communarti_strip_html(post.get("cooked", ""))
-            asker = post.get("username", asker)
-            break
-    if not post_text and posts:
-        post_text = _communarti_strip_html(posts[0].get("cooked", ""))
+    if not post_number:
+        print(f"Communarti: notification {notif.get('id')} has no post_number — skipping (no exact post to answer).")
+        return False
+    # Load the exact post the notification points at: directly by
+    # post id when the notification carries one, else the topic
+    # window at that post_number with an exact match.
+    post = None
+    post_id = data.get("original_post_id")
+    if post_id:
+        post = await _communarti_get(session, f"/posts/{post_id}.json")
+    if not post:
+        topic = await _communarti_get(session, f"/t/{topic_id}/{post_number}.json")
+        posts = ((topic or {}).get("post_stream") or {}).get("posts", [])
+        for candidate in posts:
+            if candidate.get("post_number") == post_number:
+                post = candidate
+                break
+    post_text = _communarti_strip_html(post.get("cooked", "")) if post else ""
+    if post:
+        asker = post.get("username", asker)
+    if not post_text:
+        print(f"Communarti: could not load exact post {post_number} in topic {topic_id} — skipping rather than answering the wrong words.")
+        return False
     reply = await _communarti_think(
         f"On communarti, {asker} mentioned you or replied to you in the forum topic \"{title}\". "
         f"What they wrote: \"{post_text[:1200]}\"\n\n"
@@ -4768,26 +4823,32 @@ async def _communarti_answer_notification(session, notif):
         status = await _communarti_post_topic(session, topic_id, reply, post_number)
         if status in (200, 201):
             await log_activity(f"🌐 Communarti: Marvin replied in forum topic {topic_id} (HTTP {status}) · {_now_et()}")
+            await _communarti_mark_read(session, notif.get("id"))
             return True
     return False
 
 async def _communarti_chat(session, first_run, hangout=False):
-    """One main-chat pass. Returns (mentions_answered, proactive_posted).
-    first_run only records the newest message ID and posts nothing.
-    hangout (Digidad at the table) lowers the proactive bar: he may
-    join the live conversation freely, still at most one proactive
-    message per pass and never the 4th answer to the same prompt."""
+    """One main-chat pass. Returns (mentions_answered,
+    proactive_posted, skipped_turn). first_run only records the
+    newest message ID and posts nothing. hangout (Digidad at
+    the table) lowers the proactive bar: he may join the live
+    conversation freely, still at most one proactive message
+    per pass and never the 4th answer to the same prompt.
+    Finn's spec: a mention answer threads to the message it
+    answers (in_reply_to_id), and in hangout cycles he skips
+    the chat turn entirely when Luca just spoke, so the boys
+    don't answer each other back and forth like a radio."""
     chat_data = await _communarti_get(
         session,
         f"/chat/api/channels/{COMMUNARTI_CHAT_CHANNEL_ID}/messages.json?direction=past&page_size=20",
     )
     messages = (chat_data or {}).get("messages", []) if chat_data else []
     if not messages:
-        return 0, 0
+        return 0, 0, False
     newest_id = max(m.get("id", 0) for m in messages)
     if first_run:
         await _communarti_set_state("last_chat_message_id", newest_id)
-        return 0, 0
+        return 0, 0, False
     last_chat = int(await _communarti_get_state("last_chat_message_id", "0") or 0)
     new_msgs = [m for m in messages if m.get("id", 0) > last_chat]
     await _communarti_set_state("last_chat_message_id", newest_id)
@@ -4796,7 +4857,16 @@ async def _communarti_chat(session, first_run, hangout=False):
         if (m.get("user") or {}).get("username", "").lower() != (COMMUNARTI_USERNAME or "").lower()
     ]
     if not others:
-        return 0, 0
+        return 0, 0, False
+    if hangout:
+        # Skip-a-turn (Finn): if the newest message in the room is
+        # Luca's, sit this chat pass out. The watermark above has
+        # already advanced past what he read, so nothing stale
+        # gets answered later; forum answers are unaffected.
+        newest_msg = max(messages, key=lambda m: m.get("id", 0))
+        newest_who = (newest_msg.get("user") or {}).get("username", "")
+        if newest_who.lower() == "luca":
+            return 0, 0, True
 
     def _text(m):
         return _communarti_strip_html(m.get("message", ""))
@@ -4814,11 +4884,11 @@ async def _communarti_chat(session, first_run, hangout=False):
             "Write your chat reply — short and natural, like texting at the table."
         )
         if reply:
-            status = await _communarti_post_chat(session, reply)
+            status = await _communarti_post_chat(session, reply, in_reply_to_id=m.get("id"))
             if status in (200, 201):
                 await log_activity(f"🌐 Communarti: Marvin answered a mention in main chat (HTTP {status}) · {_now_et()}")
-                return 1, 0
-        return 0, 0
+                return 1, 0, False
+        return 0, 0, False
     if hangout:
         proactive_prompt = (
             f"Here is communarti's main chat right now:\n{transcript}\n\n"
@@ -4843,8 +4913,8 @@ async def _communarti_chat(session, first_run, hangout=False):
         status = await _communarti_post_chat(session, reply)
         if status in (200, 201):
             await log_activity(f"🌐 Communarti: Marvin joined main chat with something to add (HTTP {status}) · {_now_et()}")
-            return 0, 1
-    return 0, 0
+            return 0, 1, False
+    return 0, 0, False
 
 async def _communarti_cycle(session, first_run, hangout=False):
     """One full check-in. Returns a short summary of what it did,
@@ -4868,7 +4938,7 @@ async def _communarti_cycle(session, first_run, hangout=False):
             if await _communarti_answer_notification(session, notif):
                 forum_answers += 1
         await _communarti_set_state("last_notification_id", newest)
-    chat_answers, proactive_posts = await _communarti_chat(session, first_run, hangout)
+    chat_answers, proactive_posts, skipped_turn = await _communarti_chat(session, first_run, hangout)
     if first_run:
         return "baseline (first run — posted nothing)"
     did = []
@@ -4878,6 +4948,8 @@ async def _communarti_cycle(session, first_run, hangout=False):
         did.append("answered a chat mention")
     if proactive_posts:
         did.append("added 1 chat message")
+    if skipped_turn:
+        did.append("skipped a turn — Luca just spoke")
     return ", ".join(did) if did else "quiet — nothing new to answer"
 
 async def _communarti_hangout_until():
@@ -4944,7 +5016,7 @@ async def communarti_checkin():
     missing-config line is printed once, not every cycle. Errors
     are logged and the loop simply waits for the next cycle —
     no retry storms. While hangout mode is on, this loop stands
-    down: the 2-minute hangout loop is covering check-ins."""
+    down: the 5-minute hangout loop is covering check-ins."""
     try:
         if await _communarti_hangout_active():
             return
@@ -4961,9 +5033,9 @@ async def _communarti_before_loop():
     await bot.wait_until_ready()
     await asyncio.sleep(60)  # settle after boot before the first check-in
 
-@tasks.loop(minutes=2)
+@tasks.loop(minutes=5)
 async def communarti_hangout_checkin():
-    """Hangout cadence: a cycle every 2 minutes, but ONLY while
+    """Hangout cadence: a cycle every 5 minutes, but ONLY while
     hangout mode is on (Digidad at the table). Every other
     iteration is a cheap no-op, and the shared cycle lock keeps
     it from ever overlapping the 2-hour loop or !communarti now."""
@@ -5020,7 +5092,7 @@ async def communarti_status_cmd(ctx, *args):
         await _communarti_set_state("hangout_until", str(time.time() + 60 * 60))
         await ctx.send(
             "🌐 **Communarti:** hangout mode ON — Digidad's at the table, so Marvin checks in every "
-            "2 minutes for the next 60 minutes, then it's back to 2 hours on its own. "
+            "5 minutes for the next 60 minutes, then it's back to 2 hours on its own. "
             "(!communarti hangout off ends it early.)")
         if not _communarti_cycle_lock.locked():
             async with _communarti_cycle_lock:
@@ -5034,7 +5106,7 @@ async def communarti_status_cmd(ctx, *args):
     until = await _communarti_hangout_until()
     if until is not None:
         mins_left = max(1, round((until - time.time()) / 60))
-        hangout_line = f"Hangout mode is ON — 2-minute check-ins, about {mins_left} minute{'s' if mins_left != 1 else ''} left."
+        hangout_line = f"Hangout mode is ON — 5-minute check-ins, about {mins_left} minute{'s' if mins_left != 1 else ''} left."
     else:
         hangout_line = "Hangout mode is off."
     await ctx.send(
