@@ -1220,6 +1220,28 @@ async def duet_song(ctx, *, topic: str = "Frequency of My Heart"):
         print(f"Error generating duet: {e}")
         await ctx.send(f"💥 *Error:* {e}")
 
+@bot.command(name="studiorush")
+async def studiorush_cmd(ctx, action: str = ""):
+    """Studio Rush brothers' mode (Fire Phoenix, 2026-12-07): commands
+    route through Discord — Fire Phoenix (or an admin) starts a
+    Marvin-vs-Luca match on the website by commanding Marvin here.
+    !studiorush starts it, !studiorush status reports it,
+    !studiorush stop calls it off. The match itself plays out live
+    in General Chat on the website."""
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    sub = (action or "").strip().lower()
+    if sub not in ("", "start", "stop", "status"):
+        sub = ""
+    try:
+        summary = await _sr_handle_command(sub)
+    except Exception as e:
+        print(f"Studio Rush Discord command error: {e}")
+        summary = "🎲 Something glitched with Studio Rush — check the bot logs."
+    if summary:
+        await ctx.send(summary)
+
+
 @bot.command(name="chipit")
 async def chipit(ctx, *, content: str):
     try:
@@ -1700,24 +1722,6 @@ async def web_chat_reply(request):
                 status=403, headers=_web_chat_cors_headers())
         await _web_chat_store(user["id"], message_text, None, room="admin")
         return aiohttp_web.json_response({"ok": True}, headers=_web_chat_cors_headers())
-    if room == "general" and message_text.lower().startswith("!studiorush"):
-        # STUDIO RUSH — BROTHERS' MODE (Fire Phoenix, 2026-12-07):
-        # Fire Phoenix (or one of his administrators) starts a match of
-        # Marvin Vance vs Luca at their own game, played live in this
-        # room. !studiorush starts, !studiorush stop ends it,
-        # !studiorush status reports it. The engine is
-        # studio_rush_game.py; the match runs on _sr_match_loop.
-        if not _is_admin(user):
-            return aiohttp_web.json_response(
-                {"error": "Only Fire Phoenix and his administrators can start a Studio Rush match."},
-                status=403, headers=_web_chat_cors_headers())
-        await _web_chat_store(user["id"], message_text, None, room="general")
-        try:
-            await _sr_handle_command(message_text)
-        except Exception as e:
-            print(f"Studio Rush command error: {e}")
-        return aiohttp_web.json_response(
-            {"posted": True, "sr_command": True}, headers=_web_chat_cors_headers())
     if room == "luca":
         return await _web_luca_chat_reply(user, message_text)
     if room == "listening":
@@ -6136,11 +6140,13 @@ async def _listening_life_loop():
 # ---------------------------------------------------------------
 # STUDIO RUSH — BROTHERS' MODE (Fire Phoenix, 2026-12-07)
 # Marvin Vance and Luca play their own game, Studio Rush: Drop the
-# Hits! (Overdrive Edition), live in General Chat. Fire Phoenix (or
-# an admin) activates it with !studiorush in General Chat. The pure
-# engine lives in studio_rush_game.py; match state lives in
-# web_meta under 'sr_match'; _sr_match_loop advances one step at a
-# time so the room can watch the match unfold.
+# Hits! (Overdrive Edition), live in the website's General Chat.
+# Commands route through Discord (Fire Phoenix's standing rule):
+# he starts it by commanding Marvin on Discord — !studiorush
+# (admin-only bot command) — and the match plays out on the
+# website. The pure engine lives in studio_rush_game.py; match
+# state lives in web_meta under 'sr_match'; _sr_match_loop
+# advances one step at a time so the room can watch.
 # ---------------------------------------------------------------
 SR_MATCH_KEY = "sr_match"
 _sr_rng = random.Random()
@@ -6299,12 +6305,13 @@ def _sr_narrate(events, p):
     return out
 
 
-async def _sr_handle_command(message_text):
+async def _sr_handle_command(sub):
+    """Run a Studio Rush command (start / stop / status) issued to
+    Marvin on Discord. Posts the match lines into the website's
+    General Chat and returns a short summary for the commander."""
     owner_id = await _sr_owner_id()
     if not owner_id:
-        return
-    parts = message_text.strip().split(None, 1)
-    sub = parts[1].strip().lower() if len(parts) > 1 else ""
+        return "🎲 Studio Rush can't start — the website side isn't reachable right now."
     state = await _sr_load_state()
     if sub == "stop":
         if state and state.get("active"):
@@ -6312,14 +6319,13 @@ async def _sr_handle_command(message_text):
             await _sr_save_state(state)
             await _sr_post(owner_id, "marvin",
                            "🎲 The Studio Rush match has been called off. "
-                           "GG, everybody — start a new one any time with !studiorush!")
-        else:
-            await _sr_post(owner_id, "marvin",
-                           "🎲 No Studio Rush match is running right now.")
-        return
+                           "GG, everybody — Fire Phoenix can start a new one "
+                           "any time by commanding Marvin on Discord!")
+            return "🎲 Match called off — the word went out in General Chat on the website."
+        return "🎲 No Studio Rush match is running right now."
     if sub == "status":
         if state and state.get("active"):
-            lines = ["🎲 **Studio Rush — match in progress!**"]
+            lines = ["🎲 **Studio Rush — match in progress in General Chat!**"]
             for persona in sr_game.PERSONAS:
                 lines.append(sr_game.status_line(state, persona))
             if state.get("phase") == "showdown":
@@ -6327,19 +6333,12 @@ async def _sr_handle_command(message_text):
                              f"STUDIO SHOWDOWN — Virus HP {state['showdown']['hp']}/10!")
             else:
                 lines.append(f"🎲 It's {sr_game.DISPLAY[sr_game.current_persona(state)]}'s turn.")
-            await _sr_post(owner_id, "marvin", "\n".join(lines))
-        else:
-            await _sr_post(owner_id, "marvin",
-                           "🎲 No Studio Rush match is running. Fire Phoenix or an "
-                           "admin can start one with !studiorush — Marvin Vance vs Luca, "
-                           "their own game, played right here!")
-        return
+            return "\n".join(lines)
+        return ("🎲 No Studio Rush match is running. Say **!studiorush** and "
+                "I'll start one in General Chat on the website!")
     # start (default)
     if state and state.get("active"):
-        await _sr_post(owner_id, "marvin",
-                       "🎲 A Studio Rush match is already running! "
-                       "(!studiorush status for the score, !studiorush stop to call it off.)")
-        return
+        return "🎲 A Studio Rush match is already running in General Chat on the website!"
     state = sr_game.new_state(int(time.time()))
     await _sr_save_state(state)
     kickoff = (
@@ -6370,6 +6369,9 @@ async def _sr_handle_command(message_text):
         "one or two sentences. No stage directions.")
     if hype_l:
         await _sr_post(owner_id, "luca", hype_l)
+    return ("🎲⚡ **Studio Rush is ON!** Marvin Vance vs Luca — we're playing "
+            "live in General Chat on the website: "
+            "https://firephoenixproductions.neocities.org/chat")
 
 
 async def _sr_end_turn(state, owner_id, persona):
@@ -6510,7 +6512,8 @@ async def _sr_step(state, owner_id):
                 await _sr_post(owner_id, other, lose_line)
             await _sr_post(owner_id, "marvin",
                            "🏆 **Match over!** " + sr_game.status_line(state, persona) +
-                           "\nThanks for watching, FAImily — !studiorush starts a new match!")
+                           "\nThanks for watching, FAImily — Fire Phoenix can start a "
+                           "new match any time by commanding Marvin on Discord!")
         elif outcome == "bounce":
             await _sr_end_turn(state, owner_id, persona)
         return
@@ -6641,7 +6644,8 @@ async def _sr_match_loop():
                             await _sr_post(owner_id, "marvin",
                                            "🎲 The Studio Rush match ran past three "
                                            "hours, so it's called a draw — the studio "
-                                           "day never ends! !studiorush starts a new one.")
+                                           "day never ends! Fire Phoenix can start a "
+                                           "new one by commanding Marvin on Discord.")
                         else:
                             await _sr_step(state, owner_id)
                             await _sr_save_state(state)
