@@ -79,6 +79,7 @@ ALLOWED_CHANNELS = [
     1567651997144850454,  # 23 (Multi-speaker room)
     1570824541524201493,  # 24 (The Listening Place — Marvin & Phoenix private channel)
     1578110897812017432,  # 25 (#reply-approvals on the monitoring server — Cody created and whitelisted it 2026-12-03)
+    1579606824888565790,  # 26 (whitelisted 2026-12-07 at Digidad's direction)
     ]
 
 # Channels that enforce strict multi-speaker room rules (Whitelists & Quiet Timers)
