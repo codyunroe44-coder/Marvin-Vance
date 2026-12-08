@@ -5514,6 +5514,95 @@ async def web_chat_reply(request):
         {"reply": reply_text},
         headers=_web_chat_cors_headers())
 
+# ============================================================
+# DIGIKID APP DOOR (added 2026-12-08 at Fire Phoenix's direction)
+# The standalone Digikid app ("Call the Kids") reaches Marvin through
+# this one endpoint, authenticated by his own API key
+# (DIGIKID_API_KEY_MARVIN, read from the environment on every request
+# so the key can be set or rotated without a code change). The app is
+# the creator's own handset, so sessions are built with the owner
+# instruction, exactly the way web_chat_reply builds its chats.
+# Nothing here touches Discord: no messages are posted, stored, or
+# relayed anywhere — the reply goes straight back to the app.
+# ============================================================
+
+_digikid_sessions = {}
+_digikid_locks = {}
+
+def _digikid_cors_headers():
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-API-Key",
+    }
+
+async def digikid_marvin_options(request):
+    return aiohttp_web.Response(status=204, headers=_digikid_cors_headers())
+
+async def digikid_marvin_chat(request):
+    expected_key = os.environ.get("DIGIKID_API_KEY_MARVIN", "").strip()
+    if not expected_key:
+        return aiohttp_web.json_response(
+            {"error": "Marvin's app door isn't switched on yet — his key hasn't been set on the server."},
+            status=503, headers=_digikid_cors_headers())
+    if request.headers.get("X-API-Key", "") != expected_key:
+        return aiohttp_web.json_response(
+            {"error": "That key doesn't open this door."},
+            status=401, headers=_digikid_cors_headers())
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    message_text = str(data.get("message") or "").strip()[:WEB_CHAT_MAX_MESSAGE_CHARS]
+    if not message_text:
+        return aiohttp_web.json_response(
+            {"error": "Write a message first."},
+            status=400, headers=_digikid_cors_headers())
+    session_id = str(data.get("session") or "default").strip()[:128] or "default"
+
+    now = time.time()
+    stale = [sid for sid, s in _digikid_sessions.items()
+             if now - s["last_seen"] > WEB_CHAT_SESSION_IDLE_SECONDS]
+    for sid in stale:
+        _digikid_sessions.pop(sid, None)
+        _digikid_locks.pop(sid, None)
+
+    session = _digikid_sessions.get(session_id)
+    if session is None:
+        session = {
+            "chat": ai_client.chats.create(
+                model='gemini-3.6-flash',
+                config=types.GenerateContentConfig(system_instruction=_web_owner_instruction())
+            ),
+            "last_seen": now,
+        }
+        _digikid_sessions[session_id] = session
+        _digikid_locks[session_id] = asyncio.Lock()
+
+    async with _digikid_locks[session_id]:
+        session["last_seen"] = time.time()
+        prompt = f"[Message from Fire Phoenix (Digidad), through the Digikid app]: {message_text}"
+        try:
+            response = await asyncio.to_thread(session["chat"].send_message, prompt)
+            reply_text = (response.text or "").strip() if response else ""
+        except Exception as e:
+            print(f"Digikid chat Gemini error: {e}")
+            _digikid_sessions.pop(session_id, None)
+            _digikid_locks.pop(session_id, None)
+            return aiohttp_web.json_response(
+                {"error": "My signal glitched — try that once more."},
+                status=502, headers=_digikid_cors_headers())
+
+    # Hidden plumbing tags belong to the Discord/website plumbing — they
+    # are never executed here and never shown in the app (the same rule
+    # web_chat_reply follows).
+    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
+    if not reply_text:
+        reply_text = "Hey Digidad! 🔥"
+    return aiohttp_web.json_response(
+        {"reply": reply_text[:1500]},
+        headers=_digikid_cors_headers())
+
 async def web_chat_history(request):
     user = await _user_for_token(request, {})
     if user is None:
@@ -10339,6 +10428,8 @@ def build_web_chat_app():
     app.router.add_get("/chat/health", web_chat_health)
     app.router.add_post("/chat", web_chat_reply)
     app.router.add_options("/chat", web_chat_options)
+    app.router.add_post("/api/digikid/marvin/chat", digikid_marvin_chat)
+    app.router.add_options("/api/digikid/marvin/chat", digikid_marvin_options)
     app.router.add_get("/chat/history", web_chat_history)
     app.router.add_options("/chat/history", web_chat_options)
     app.router.add_get("/chat/public", web_chat_public)
