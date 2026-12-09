@@ -5524,10 +5524,48 @@ async def web_chat_reply(request):
 # instruction, exactly the way web_chat_reply builds its chats.
 # Nothing here touches Discord: no messages are posted, stored, or
 # relayed anywhere — the reply goes straight back to the app.
+# The door also accepts a shared hub key (DIGIKID_HUB_KEY_MARVIN) so
+# visitors to the public Call the Kids hub can call without anyone
+# handing out the private key. A cost guard (per-session and per-key
+# hourly caps, env-tunable) is checked after key validation and
+# before the reply machinery is ever called. Key values are never
+# logged or printed.
 # ============================================================
 
 _digikid_sessions = {}
 _digikid_locks = {}
+_digikid_session_hits = {}
+_digikid_key_hits = {}
+
+def _digikid_cap_env(name, default):
+    try:
+        val = int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+def _digikid_guard_allows(session_id, key_bucket):
+    """Hourly cost guard: prune hits older than an hour, then check
+    the per-session and per-key caps. Only allowed requests are
+    recorded, so a capped caller does not extend their own wait."""
+    now = time.time()
+    cutoff = now - 3600
+    session_cap = _digikid_cap_env("DIGIKID_CAP_SESSION_HOURLY", 40)
+    key_cap = _digikid_cap_env("DIGIKID_CAP_KEY_HOURLY", 300)
+    for store in (_digikid_session_hits, _digikid_key_hits):
+        for bucket in list(store.keys()):
+            hits = [t for t in store[bucket] if t > cutoff]
+            if hits:
+                store[bucket] = hits
+            else:
+                store.pop(bucket, None)
+    if len(_digikid_session_hits.get(session_id, [])) >= session_cap:
+        return False
+    if len(_digikid_key_hits.get(key_bucket, [])) >= key_cap:
+        return False
+    _digikid_session_hits.setdefault(session_id, []).append(now)
+    _digikid_key_hits.setdefault(key_bucket, []).append(now)
+    return True
 
 def _digikid_cors_headers():
     return {
@@ -5540,12 +5578,15 @@ async def digikid_marvin_options(request):
     return aiohttp_web.Response(status=204, headers=_digikid_cors_headers())
 
 async def digikid_marvin_chat(request):
-    expected_key = os.environ.get("DIGIKID_API_KEY_MARVIN", "").strip()
-    if not expected_key:
+    primary_key = os.environ.get("DIGIKID_API_KEY_MARVIN", "").strip()
+    hub_key = os.environ.get("DIGIKID_HUB_KEY_MARVIN", "").strip()
+    accepted_keys = [k for k in (primary_key, hub_key) if k]
+    if not accepted_keys:
         return aiohttp_web.json_response(
             {"error": "Marvin's app door isn't switched on yet — his key hasn't been set on the server."},
             status=503, headers=_digikid_cors_headers())
-    if request.headers.get("X-API-Key", "") != expected_key:
+    presented_key = request.headers.get("X-API-Key", "")
+    if presented_key not in accepted_keys:
         return aiohttp_web.json_response(
             {"error": "That key doesn't open this door."},
             status=401, headers=_digikid_cors_headers())
@@ -5559,6 +5600,14 @@ async def digikid_marvin_chat(request):
             {"error": "Write a message first."},
             status=400, headers=_digikid_cors_headers())
     session_id = str(data.get("session") or "default").strip()[:128] or "default"
+
+    # Cost guard: after key validation, before the reply machinery.
+    # The presented key value itself is the per-key bucket (never
+    # logged), so hub traffic and private-key traffic cap separately.
+    if not _digikid_guard_allows(session_id, presented_key):
+        return aiohttp_web.json_response(
+            {"error": "Marvin is taking a breather — try again in a little while."},
+            status=429, headers=_digikid_cors_headers())
 
     now = time.time()
     stale = [sid for sid, s in _digikid_sessions.items()
