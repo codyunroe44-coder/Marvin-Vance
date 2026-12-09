@@ -10601,9 +10601,19 @@ def build_web_chat_app():
 async def _run_everything():
     asyncio.create_task(_forum_marvin_selfpost_loop())
     asyncio.create_task(_forum_luca_selfpost_loop())
-    asyncio.create_task(_friday_opener_loop())
-    asyncio.create_task(_listening_life_loop())
-    asyncio.create_task(_sr_match_loop())
+    # STANDALONE WEBSITE CUTOVER (Fire Phoenix, 2026-12-09): the
+    # website now runs as its own service (Fire Phoenix Website).
+    # With MARVIN_WEB_ENABLED=0 this bot no longer runs the
+    # website's background loops — the standalone service owns
+    # them, and two loop-runners on the shared database would
+    # double-post. The HTTP app below STAYS UP: it also serves
+    # Marvin's Digikid door (/api/digikid/marvin/chat).
+    if os.getenv("MARVIN_WEB_ENABLED", "1") != "0":
+        asyncio.create_task(_friday_opener_loop())
+        asyncio.create_task(_listening_life_loop())
+        asyncio.create_task(_sr_match_loop())
+    else:
+        print("Marvin web loops OFF — the standalone website service owns them")
     port = int(os.getenv("PORT", "8080"))
     runner = aiohttp_web.AppRunner(build_web_chat_app())
     await runner.setup()
