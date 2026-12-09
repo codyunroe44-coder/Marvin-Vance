@@ -16,6 +16,7 @@ from html import unescape as html_unescape
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import studio_rush_game as sr_game
+import marvin_watch
 import aiohttp
 from aiohttp import web as aiohttp_web
 import asyncpg
@@ -336,6 +337,23 @@ async def on_ready():
         print(f'Database pool error: {e}')
     
     bot.add_view(MemoryApprovalView())
+    # Marvin Watch (YouTube watching, 2026-12-09): registers the
+    # admin-only !watch command and re-registers the buttons on any
+    # watch-approval cards still waiting on Digidad. Configured with
+    # this module's own helpers so marvin_watch never imports bot.py.
+    try:
+        await marvin_watch.setup(
+            bot,
+            get_pool=lambda: DB_POOL,
+            ai_client=ai_client,
+            system_instruction=SYSTEM_INSTRUCTION,
+            admin_ids=ADMIN_IDS,
+            digidad_user_id=DIGIDAD_USER_ID,
+            send_digidad_dm=_send_digidad_dm,
+            get_approvals_channel=_get_reply_approvals_channel,
+            log_activity=log_activity)
+    except Exception as e:
+        print(f"marvin_watch setup error: {e}")
     print(f'Marvin Vance is online as {bot.user}')
     if not room_quiet_timer.is_running():
         room_quiet_timer.start()
@@ -954,6 +972,16 @@ async def on_message(message):
     channel_id = message.channel.id
     if not is_dm and not channel_active_states.get(channel_id, False):
         return
+
+    # Marvin Watch (2026-12-09): a YouTube link from a non-admin in a
+    # room Marvin is awake in (or a DM) becomes a watch-approval card
+    # for Digidad, and Marvin's honest "can't open it yet" line goes
+    # to the room. Observe-only — the message still flows on to his
+    # brain below exactly as before.
+    try:
+        await marvin_watch.observe(message, is_dm)
+    except Exception as e:
+        print(f"marvin_watch observe error: {e}")
 
     # Update last activity timestamp for quiet timer
     if not is_dm:
