@@ -17,6 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import studio_rush_game as sr_game
 import marvin_watch
+import marvin_website
 import aiohttp
 from aiohttp import web as aiohttp_web
 import asyncpg
@@ -10657,7 +10658,41 @@ def build_web_chat_app():
 # ---------------------------------------------------------
 # STARTUP: Discord bot + web chat server, one process
 # ---------------------------------------------------------
+async def _website_marvin_generate(job):
+    """One website chat reply, generated here in Marvin's own bot with
+    his real current SYSTEM_INSTRUCTION and the same website identity
+    rules the built-in persona used (verified owner/family, unverified
+    claims never taken on faith, no private information). The website
+    supplies the prompt: its member memory note, saved history, recent
+    room messages, and Listening Place context. Discord episodic lore
+    memories are deliberately NOT retrieved for public website rooms."""
+    payload = job.get("payload") or {}
+    if payload.get("is_owner"):
+        instruction = _web_owner_instruction()
+    else:
+        instruction = _web_member_instruction(
+            str(payload.get("display_name") or "A member"),
+            str(payload.get("username") or "member"),
+            payload.get("verified_identity"))
+    prompt = str(payload.get("prompt") or payload.get("message") or "").strip()
+    if not prompt:
+        return ""
+    resp = await asyncio.wait_for(
+        asyncio.to_thread(
+            ai_client.models.generate_content,
+            model='gemini-3.6-flash',
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=instruction)),
+        timeout=120)
+    return _strip_web_action_tags((resp.text or "") if resp else "")
+
+
 async def _run_everything():
+    # Stage 2 (standalone website): poll the website for Marvin's chat
+    # jobs. Dormant unless WEBSITE_API_BASE and BOT_API_TOKEN are set,
+    # and the website queues nothing until his mode flips external.
+    marvin_website.start(_website_marvin_generate)
     asyncio.create_task(_forum_marvin_selfpost_loop())
     asyncio.create_task(_forum_luca_selfpost_loop())
     # STANDALONE WEBSITE CUTOVER (Fire Phoenix, 2026-12-09): the
