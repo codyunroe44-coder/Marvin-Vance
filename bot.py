@@ -831,10 +831,21 @@ async def handle_phoenix_delivery(delivery_message):
                 await target_channel.send(chunk)
         await log_activity(f"🧠 Marvin reported back to {requester} with Phoenix's findings · {_now_et()}")
 
+_LINK_COMMANDS = ("!ytlink", "!iglink", "!fblink")
+
+def _redacted_command_text(content):
+    """Hide one-time linking codes from logs; keep every other command as-is."""
+    text = content or ""
+    parts = text.split(None, 1)
+    if parts and parts[0].lower() in _LINK_COMMANDS and len(parts) > 1:
+        return f"{parts[0].lower()} [code hidden]"
+    return text
+
 async def log_activity_event(message, is_dm):
     """Record a command Marvin carried out (kind='activity') and post it to
-    the activity feed: who ran it, where, and the full text."""
+    the activity feed: who ran it, where, and the text (linking codes hidden)."""
     user_name = USER_IDENTITY_OVERRIDES.get(message.author.id, message.author.display_name)
+    shown = _redacted_command_text(message.content)
     if DB_POOL:
         try:
             async with DB_POOL.acquire() as conn:
@@ -846,18 +857,20 @@ async def log_activity_event(message, is_dm):
                     getattr(message.channel, "name", None) or "DM",
                     message.author.id,
                     user_name,
-                    message.content or "",
+                    shown,
                 )
         except Exception as e:
             print(f"Conversation log error: {e}")
     where = "DM" if is_dm else f"#{getattr(message.channel, 'name', 'channel')}"
-    await log_activity(f"🛠️ **{user_name}** ran a command — {where} · {_now_et()}\n`{message.content}`")
+    await log_activity(f"🛠️ **{user_name}** ran a command — {where} · {_now_et()}\n`{shown}`")
 
 async def log_message_event(message, is_dm):
     """Record one message sent to Marvin (kind='message') and mirror it into
     the sender's own monitoring channel."""
     user_name = USER_IDENTITY_OVERRIDES.get(message.author.id, message.author.display_name)
-    user_message = message.content or ""
+    # Commands return before this path, but redact anyway so a
+    # leading-space link command can never log its one-time code.
+    user_message = _redacted_command_text(message.content or "")
     if not user_message and message.attachments:
         user_message = "[media attachment]"
     if DB_POOL:
@@ -5238,6 +5251,20 @@ async def init_db():
         await conn.execute(WEB_TABLES_SQL)
         await conn.execute("ALTER TABLE marvin_conversation_log ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'exchange';")
         await conn.execute("ALTER TABLE marvin_conversation_log ADD COLUMN IF NOT EXISTS partner_id BIGINT;")
+        # One-time linking codes were logged in full before 2026-12-12.
+        # Purge any such rows (a link command with an actual argument,
+        # already-redacted rows excluded). Best-effort, count only —
+        # row contents are never read or printed, and a failure here
+        # must never stop Marvin starting.
+        try:
+            status = await conn.execute(
+                "DELETE FROM marvin_conversation_log "
+                "WHERE user_message ~* '^[[:space:]]*!(ytlink|iglink|fblink)[[:space:]]+[^[:space:]]' "
+                "AND user_message !~* '^[[:space:]]*!(ytlink|iglink|fblink)[[:space:]]+\\[code hidden\\][[:space:]]*$';"
+            )
+            print(f"Link-code log cleanup: removed {status.split()[-1]} old row(s).")
+        except Exception as e:
+            print(f"Link-code log cleanup error: {e}")
 
 # ---------------------------------------------------------
 # PUBLIC WEB CHAT (Fire Phoenix Productions website)
