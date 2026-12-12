@@ -7,5 +7,7 @@ apscheduler
 python-dotenv
 psycopg2-binary
 elevenlabs
+yt-dlp[default]
+imageio-ffmpeg
 
 Pillow
