@@ -112,16 +112,14 @@ def get_warning_threshold(channel_id):
 # ---------------------------------------------------------
 # ADMIN IDs & ROOM SPEAKER WHITELIST IDs
 # ---------------------------------------------------------
+# Only two admins (Fire Phoenix, 2026-12-13): Kieran and Fire Phoenix.
 ADMIN_IDS = [
-    657970330362707979,
-    562275970103509014,
-    1328778463334760529,
-    1429408267767124088,
-    1570638221128376463,
+    562275970103509014,  # Kieran
+    1429408267767124088,  # Fire Phoenix
 ]
 
 ROOM_ALLOWED_IDS = ADMIN_IDS + [
-    # Add other authorized Digikid / bot / collaborator IDs here if needed
+    1570638221128376463,  # Phoenix Flash — conversation only, not an admin
 ]
 
 USER_IDENTITY_OVERRIDES = {
