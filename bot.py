@@ -4908,6 +4908,45 @@ async def _communarti_answer_notification(session, notif):
             return True
     return False
 
+def _communarti_chat_text(m):
+    text = _communarti_strip_html(m.get("message", ""))
+    raw = str(m.get("message", "") or "")
+    if m.get("uploads") or m.get("attachments") or "<img" in raw.lower() or "![" in raw:
+        text = (text + " [shared an image/attachment]").strip()
+    return text
+
+def _communarti_chat_context(messages, focus_id=None, limit=25):
+    """The actual recent #chat, oldest to newest, for one reply.
+
+    Deliberately built from the whole fetched window — not only
+    messages new since the last check and not only other people.
+    In hangout the watermark advances every 2 minutes, so a
+    new-only transcript could be the mentioning message alone,
+    leaving Marvin to guess what "him", "it", or "that" meant.
+    Marvin's own messages stay in, so he can see what people are
+    answering. When a focus message is given, the window is
+    centred on it (mostly what led up to it, a little of what
+    followed) and that message is marked in place, once."""
+    ordered = sorted(messages or [], key=lambda m: m.get("id", 0))
+    if focus_id is not None and any(m.get("id") == focus_id for m in ordered):
+        idx = next(i for i, m in enumerate(ordered) if m.get("id") == focus_id)
+        start = max(0, min(idx - (limit - 6), len(ordered) - limit))
+        ordered = ordered[start:start + limit]
+    else:
+        ordered = ordered[-limit:]
+    lines = []
+    for m in ordered:
+        who = (m.get("user") or {}).get("username", "someone")
+        when = str(m.get("created_at", "") or "")[:19]
+        stamp = f" [{when}]" if when else ""
+        reply_to = m.get("in_reply_to_id")
+        threading = f" (replying to message {reply_to})" if reply_to else ""
+        marker = ">>> MESSAGE TO ANSWER: " if m.get("id") == focus_id else ""
+        lines.append(
+            f"{marker}#{m.get('id')}{stamp} {who}{threading}: "
+            f"{_communarti_chat_text(m)[:600]}")
+    return "\n".join(lines)
+
 async def _communarti_chat(session, first_run, hangout=False):
     """One main-chat pass. Returns (mentions_answered,
     proactive_posted, skipped_turn, proactive_held).
@@ -4928,9 +4967,11 @@ async def _communarti_chat(session, first_run, hangout=False):
     are exempt."""
     chat_data = await _communarti_get(
         session,
-        f"/chat/api/channels/{COMMUNARTI_CHAT_CHANNEL_ID}/messages.json?direction=past&page_size=20",
+        f"/chat/api/channels/{COMMUNARTI_CHAT_CHANNEL_ID}/messages.json?direction=past&page_size=30",
     )
     messages = (chat_data or {}).get("messages", []) if chat_data else []
+    # Never trust the API's return order for conversation order.
+    messages = sorted(messages, key=lambda m: m.get("id", 0))
     if not messages:
         return 0, 0, False, False
     newest_id = max(m.get("id", 0) for m in messages)
@@ -4962,14 +5003,29 @@ async def _communarti_chat(session, first_run, hangout=False):
     def _who(m):
         return (m.get("user") or {}).get("username", "someone")
 
-    transcript = "\n".join(f"{_who(m)}: {_text(m)}" for m in reversed(others[-12:]))
-    mentions = [m for m in others if "marvin" in _text(m).lower()]
+    # Full recent chat, not only what is new since the watermark:
+    # frequent check-ins must not leave him with a mention alone.
+    transcript = _communarti_chat_context(messages)
+    marvin_ids = {
+        m.get("id") for m in messages
+        if (m.get("user") or {}).get("username", "").lower() == (COMMUNARTI_USERNAME or "").lower()
+    }
+    mentions = [
+        m for m in others
+        if "marvin" in _text(m).lower() or m.get("in_reply_to_id") in marvin_ids
+    ]
     if mentions:
         m = mentions[-1]
         reply = await _communarti_think(
-            f"In communarti's main chat, {_who(m)} just said this to you or about you: \"{_text(m)[:800]}\"\n"
-            f"Recent chat for context:\n{transcript}\n\n"
-            "Write your chat reply — short and natural, like texting at the table."
+            "Here is communarti's actual main chat, oldest to newest. "
+            "Read the whole conversation before answering, including your own messages, "
+            "shared images, and who is replying to whom. Work out what people are really "
+            "talking about and what words like \"him\", \"it\", and \"that\" refer to. "
+            "Do not invent a topic from the marked message alone, and do not drag in an "
+            "unrelated running joke when the chat is about something else.\n"
+            f"{_communarti_chat_context(messages, focus_id=m.get('id'))}\n\n"
+            f"Answer the marked message from {_who(m)}. Write your chat reply — "
+            "short and natural, like texting at the table."
         )
         if reply:
             status = await _communarti_post_chat(session, reply, in_reply_to_id=m.get("id"))
