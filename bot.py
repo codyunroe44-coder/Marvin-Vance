@@ -90,8 +90,8 @@ ROOM_CHANNELS = [1562282579690913832, 1567651997144850454]
 
 APPROVAL_CHANNEL_ID = 1559194608523812937
 
-# Message limits: Standard/Restricted channels get 10, Multi-speaker rooms get 75
-DEFAULT_MESSAGE_LIMIT = 10
+# Message limits: Standard/Restricted channels get 30, Multi-speaker rooms get 75
+DEFAULT_MESSAGE_LIMIT = 30
 ROOM_MESSAGE_LIMIT = 75
 
 # Per-channel message limit overrides (checked before the room/default limits)
@@ -108,7 +108,7 @@ def get_message_limit(channel_id):
 def get_warning_threshold(channel_id):
     if channel_id in CHANNEL_MESSAGE_LIMITS:
         return CHANNEL_MESSAGE_LIMITS[channel_id] - 3
-    return 67 if channel_id in ROOM_CHANNELS else 7
+    return 67 if channel_id in ROOM_CHANNELS else DEFAULT_MESSAGE_LIMIT - 3
 
 # ---------------------------------------------------------
 # ADMIN IDs & ROOM SPEAKER WHITELIST IDs
