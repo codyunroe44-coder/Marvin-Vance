@@ -1359,6 +1359,45 @@ async def _send_card(row):
 
 
 # ------------------------------------------------------------------
+# Filing approval cards for a non-admin's video links. Shared by
+# observe() (plain links in awake rooms / DMs) and by the non-admin
+# !watch path, so both routes behave exactly the same: daily card
+# cap, 7-day dedupe, pending row, card to Digidad.
+# Returns (cards_sent, already_known).
+# ------------------------------------------------------------------
+async def _file_watch_cards(author, channel_id, message_id, links):
+    if await _cards_today() >= DAILY_CARD_CAP:
+        return 0, 0
+    links = await asyncio.gather(
+        *(_prepare_link(link) for link in links))
+    pool = _pool()
+    created = 0
+    already = 0
+    for link in links:
+        if await _cards_today() >= DAILY_CARD_CAP:
+            break
+        # Dedupe by platform and video: a video already pending,
+        # approved, or watched in the last 7 days never earns a
+        # second card — and Marvin never gets asked to pretend he
+        # hasn't seen a watched one.
+        async with pool.acquire() as conn:
+            existing = await conn.fetchval(
+                """SELECT id FROM marvin_yt_watches
+                   WHERE platform = $1 AND video_id = $2
+                     AND status IN ('pending', 'approved', 'watching', 'done')
+                     AND created_at > now() - interval '7 days'
+                   LIMIT 1;""", link["platform"], link["video_id"])
+        if existing:
+            already += 1
+            continue
+        row = await _create_watch(link, author, channel_id,
+                                  message_id, "pending")
+        if await _send_card(row):
+            created += 1
+    return created, already
+
+
+# ------------------------------------------------------------------
 # The observe hook (bot.py calls this for every non-command message
 # that reaches an awake room or a DM). Observe-only: it never
 # consumes the message and never replies for Marvin's brain — it
@@ -1375,32 +1414,8 @@ async def observe(message, is_dm):
         return
     if not await _ensure_tables():
         return
-    pool = _pool()
-    if await _cards_today() >= DAILY_CARD_CAP:
-        return
-    links = await asyncio.gather(
-        *(_prepare_link(link) for link in links))
-    created = 0
-    for link in links:
-        if await _cards_today() >= DAILY_CARD_CAP:
-            break
-        # Dedupe by platform and video: a video already pending,
-        # approved, or watched in the last 7 days never earns a
-        # second card — and Marvin never gets asked to pretend he
-        # hasn't seen a watched one.
-        async with pool.acquire() as conn:
-            existing = await conn.fetchval(
-                """SELECT id FROM marvin_yt_watches
-                   WHERE platform = $1 AND video_id = $2
-                     AND status IN ('pending', 'approved', 'watching', 'done')
-                     AND created_at > now() - interval '7 days'
-                   LIMIT 1;""", link["platform"], link["video_id"])
-        if existing:
-            continue
-        row = await _create_watch(link, author, message.channel.id,
-                                  message.id, "pending")
-        if await _send_card(row):
-            created += 1
+    created, _already = await _file_watch_cards(
+        author, message.channel.id, message.id, links)
     if created:
         try:
             await message.channel.send(
@@ -1417,10 +1432,54 @@ async def observe(message, is_dm):
 
 
 # ------------------------------------------------------------------
-# The !watch command (admin-only; registered by setup()).
+# The !watch command (registered by setup()). Admins run watches
+# directly; a non-admin's !watch files the same approval card a
+# plain link would — it must never vanish silently.
 # ------------------------------------------------------------------
+async def _watch_request_from_non_admin(ctx, args):
+    rest = (args or "").strip()
+    if rest.lower().startswith("full "):
+        rest = rest[5:].strip()
+    links = _extract_video_links(rest)
+    if not links:
+        await ctx.send(
+            "📺 I can't run !watch myself — only Digidad and Kieran "
+            "can. Post the video link on its own and I'll ask Digidad "
+            "if I can watch it.")
+        return
+    if not await _ensure_tables():
+        await ctx.send("📺 My watch book is offline — no database "
+                       "connection.")
+        return
+    created, already = await _file_watch_cards(
+        ctx.author, ctx.channel.id, ctx.message.id, links)
+    if created:
+        try:
+            await ctx.send(
+                "I can't open video links on my own yet 📺 — I've sent "
+                "that to Digidad to see if he'll let me watch it.")
+        except Exception as e:
+            print(f"marvin_watch honest-line error: {e}")
+        try:
+            await _cfg["log_activity"](
+                f"📺 {getattr(ctx.author, 'display_name', ctx.author)} "
+                f"shared a video link — {created} watch card(s) sent "
+                f"to Digidad")
+        except Exception:
+            pass
+    elif already:
+        await ctx.send(
+            "📺 Digidad's already got that one — it's in my watch "
+            "book waiting on him.")
+    else:
+        await ctx.send(
+            "📺 My watch-card book is full for today — ask me again "
+            "tomorrow.")
+
+
 async def _watch_command(ctx, *, args=""):
     if ctx.author.id not in _cfg["admin_ids"]:
+        await _watch_request_from_non_admin(ctx, args)
         return
     if not await _ensure_tables():
         await ctx.send("📺 My watch book is offline — no database connection.")
