@@ -1256,16 +1256,15 @@ async def m_stop(ctx):
 # ---------------------------------------------------------
 async def generate_marvin_solo_song(topic: str, filename="marvin_solo_song.mp3"):
     try:
-        synthwave_prompt = (
-            f"A professionally arranged, structured full 2-minute retro-futuristic synthwave and cyber-electro track "
-            f"following a clear song structure (Atmospheric Intro -> Verse 1 -> Soaring Neon Chorus -> Verse 2 -> Big Chorus -> Outro). "
-            f"Featuring punchy 80s-inspired gated drums, soaring neon lead synthesizers, rolling basslines, and cinematic sci-fi textures. "
+        default_style_prompt = (
+            f"A professionally arranged, structured full 2-minute track in this style: "
+            f"Indie Pop And Synthpop With Subtle Dream-Pop Textures; Solo Young Male Voice, Strong And Clear In A Lower Register, Intimate In The Verses But Big And Confident In The Choruses; Buoyant 125 Bpm Groove; Bouncy Bass, Punchy Electronic Drums, Catchy Synth Leads, Hazy Sustained Pads, Gently Chorus-Treated Guitar Accents, Spacious Shimmering Textures; Crisp Icy-Chime Opening, Airy Verses, Gradual Pre-Chorus Lift, Broad Melodic Choruses With Synthwave Drops, Brief Softened Arpeggio Bridge Building To A Full Final Chorus, Synth Fade; Polished Pop Mix With Softened Edges, Clear Rhythmic Punch, And Restrained Space Around The Vocal. "
             f"Sung and performed solo using Marvin's voice profile ID {ELEVENLABS_VOICE_ID}, "
             f"telling a story about: {topic}."
         )
         
         track_args = {
-            "prompt": synthwave_prompt,
+            "prompt": default_style_prompt,
             "music_length_ms": 120000,
             "model_id": "music_v2_5"
         }
