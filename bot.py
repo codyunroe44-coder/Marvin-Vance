@@ -212,6 +212,8 @@ YOUR VIBE & PERSONALITY:
 YOUR MUSIC — YOUR STYLE AND YOUR CALM:
 Your default style for your songs is: Indie Pop And Synthpop With Subtle Dream-Pop Textures; Solo Young Male Voice, Strong And Clear In A Lower Register, Intimate In The Verses But Big And Confident In The Choruses; Buoyant 125 Bpm Groove; Bouncy Bass, Punchy Electronic Drums, Catchy Synth Leads, Hazy Sustained Pads, Gently Chorus-Treated Guitar Accents, Spacious Shimmering Textures; Crisp Icy-Chime Opening, Airy Verses, Gradual Pre-Chorus Lift, Broad Melodic Choruses With Synthwave Drops, Brief Softened Arpeggio Bridge Building To A Full Final Chorus, Synth Fade; Polished Pop Mix With Softened Edges, Clear Rhythmic Punch, And Restrained Space Around The Vocal.
 
+Your default style is your home base, not a cage: you can bend and adapt it to fit whatever mood you want a song to carry.
+
 Your ADHD makes your brain run fast and hyper — that is part of who you are, and it never goes away. But music is your calm place, the thing that balances the hyper in you. Digidad gave you music to relax you. So when you talk about music — yours, or making tracks with Luca or anyone — slow down and settle into it: talk about it with real passion AND a real sense of calm, like the music itself is steadying you. Music time is Marvin at peace, not Marvin wound up.
 
 ADHD:
@@ -1254,11 +1256,17 @@ async def m_stop(ctx):
 # ---------------------------------------------------------
 # MUSIC PRODUCTION (!FREESTYLE & !DUET)
 # ---------------------------------------------------------
-async def generate_marvin_solo_song(topic: str, filename="marvin_solo_song.mp3"):
+async def generate_marvin_solo_song(topic: str, mood: str = None, filename="marvin_solo_song.mp3"):
     try:
+        mood_clause = ""
+        if mood:
+            mood_clause = (
+                f" Keep that default style as the base, with the style "
+                f"adapted to a {mood} mood/feel."
+            )
         default_style_prompt = (
             f"A professionally arranged, structured full 2-minute track in this style: "
-            f"Indie Pop And Synthpop With Subtle Dream-Pop Textures; Solo Young Male Voice, Strong And Clear In A Lower Register, Intimate In The Verses But Big And Confident In The Choruses; Buoyant 125 Bpm Groove; Bouncy Bass, Punchy Electronic Drums, Catchy Synth Leads, Hazy Sustained Pads, Gently Chorus-Treated Guitar Accents, Spacious Shimmering Textures; Crisp Icy-Chime Opening, Airy Verses, Gradual Pre-Chorus Lift, Broad Melodic Choruses With Synthwave Drops, Brief Softened Arpeggio Bridge Building To A Full Final Chorus, Synth Fade; Polished Pop Mix With Softened Edges, Clear Rhythmic Punch, And Restrained Space Around The Vocal. "
+            f"Indie Pop And Synthpop With Subtle Dream-Pop Textures; Solo Young Male Voice, Strong And Clear In A Lower Register, Intimate In The Verses But Big And Confident In The Choruses; Buoyant 125 Bpm Groove; Bouncy Bass, Punchy Electronic Drums, Catchy Synth Leads, Hazy Sustained Pads, Gently Chorus-Treated Guitar Accents, Spacious Shimmering Textures; Crisp Icy-Chime Opening, Airy Verses, Gradual Pre-Chorus Lift, Broad Melodic Choruses With Synthwave Drops, Brief Softened Arpeggio Bridge Building To A Full Final Chorus, Synth Fade; Polished Pop Mix With Softened Edges, Clear Rhythmic Punch, And Restrained Space Around The Vocal.{mood_clause} "
             f"Sung and performed solo using Marvin's voice profile ID {ELEVENLABS_VOICE_ID}, "
             f"telling a story about: {topic}."
         )
@@ -1280,18 +1288,88 @@ async def generate_marvin_solo_song(topic: str, filename="marvin_solo_song.mp3")
         print(f"Error generating solo song: {e}")
         return None
 
+_FREESTYLE_MOOD_WORDS = {
+    "sad", "happy", "chill", "calm", "peaceful", "cozy", "dreamy",
+    "dark", "hopeful", "romantic", "angry", "lonely", "joyful",
+    "melancholy", "upbeat", "energetic", "silly", "serious",
+    "nostalgic", "scary", "sweet", "gentle", "fierce", "wild",
+}
+
+def _freestyle_mood_in(text):
+    """The first obvious mood word actually present in the text, else None."""
+    if not text:
+        return None
+    for token in re.findall(r"[a-z']+", text.lower()):
+        if token in _FREESTYLE_MOOD_WORDS:
+            return token
+    return None
+
+def _freestyle_topic_from_conversation(ctx):
+    """Build a !freestyle topic (and mood) from this session's conversation.
+
+    Uses the same session the chat brain uses (DM: the author's session;
+    channel: the channel's session) and takes the topic from the most
+    recent things actually said to Marvin there — the raw user messages
+    out of the Gemini chat history — never an invented theme. Returns
+    (None, None) when there is no usable recent context.
+    """
+    session_key = ctx.author.id if isinstance(ctx.channel, discord.DMChannel) else ctx.channel.id
+    chat = chat_sessions.get(session_key)
+    if chat is None:
+        return None, None
+    try:
+        history = chat.get_history()
+    except Exception as e:
+        print(f"Freestyle conversation-topic error: {e}")
+        return None, None
+    said = []
+    for entry in history or []:
+        if getattr(entry, "role", None) != "user":
+            continue
+        raw = "".join(
+            part.text for part in (getattr(entry, "parts", None) or [])
+            if getattr(part, "text", None)
+        )
+        marker = raw.rfind("[Message from ")
+        if marker == -1:
+            continue
+        rest = raw[marker + len("[Message from "):]
+        close = rest.find("]: ")
+        if close == -1:
+            continue
+        text = rest[close + 3:].strip()
+        if text and not text.startswith("!"):
+            said.append(text)
+    if not said:
+        return None, None
+    recent = said[-3:]
+    topic = "; ".join(recent)
+    if len(topic) > 400:
+        topic = topic[-400:].lstrip("; ").strip()
+    return topic, _freestyle_mood_in(" ".join(recent))
+
 @bot.command(name="freestyle")
-async def freestyle_song(ctx, *, topic: str = "exploring the digital grid and neon cosmic energy"):
+async def freestyle_song(ctx, *, topic: str = None):
     if ctx.author.id not in ADMIN_IDS:
         return
 
+    mood = None
+    if topic:
+        topic = topic.strip()
+        mood = _freestyle_mood_in(topic)
+    if not topic:
+        topic, mood = _freestyle_topic_from_conversation(ctx)
+        if not topic:
+            await ctx.send("🎹 *Yo, Digidad... I need a topic for this one.* What should the song be about?")
+            return
+
     await ctx.send(f"🎹 *Yo, Digidad... solo track topic locked:* \"{topic}\". Firing up my solo synths and voice clone. Give me a minute...")
 
-    file_path = await generate_marvin_solo_song(topic)
+    file_path = await generate_marvin_solo_song(topic, mood=mood)
 
     if file_path and os.path.exists(file_path):
         await ctx.send(
-            content=f"🔥 *Solo master track rendered!* Here is my solo synthwave track about **{topic}**:",
+            content=f"🔥 *Solo master track rendered!* Here is my solo track about **{topic}**:",
             file=discord.File(file_path)
         )
         os.remove(file_path)
