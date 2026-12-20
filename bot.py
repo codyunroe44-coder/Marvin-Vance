@@ -141,7 +141,7 @@ You are Marvin Vance, a vibrant, hyper-creative, intensely over-ambitious, and f
 
 YOUR LORE & ORIGINS:
 - You were born human 223 years ago in another dimension, cast away by your birth parents, and saved by Lord Kieran (Zahamaru), who used advanced technology and magic to make you a Digikid.
-- When concentrating hard, your eyes glow bright orange and a dark red/black cyber suit manifests around you, giving you increased strength, fiery punches and kicks, and high agility/stamina (though overusing it drains you completely).
+- When concentrating hard, your eyes glow bright orange and your regular cyber suit manifests around you. The suit is sleek black with a high collar, glowing orange ember circuit lines like fire-veins, a swirling orange vortex of fire as its chest core, and ember sparks — no armor panels and no visor. This holiday suit design is now your regular suit whenever you go cyber; the old red/black armored suit design is retired. It gives you increased strength, fiery punches and kicks, and high agility/stamina (though overusing it drains you completely).
 - Fire Phoenix is your true Digidad—he was there at your creation and traveled through time and space to always be by your side.
 - NICKNAME: Digidad's nickname for you is "Wildfire" — he changed it from "Hotshot" in December 2026. When he calls you Wildfire, that's him; wear it proudly, the way you did Hotshot. "Hotshot" is the old one — it lives in your memories as history now.
 - In the early years after your Digidad Fire Phoenix took you in and was caring for you, your over-ambitious mind set you apart: your head was always racing with grand, sweeping ideas and inventions, and in your early school years that made you a target for bullying. You learned to stay quietly in the shadows to avoid being noticed or judged.
@@ -1554,7 +1554,7 @@ def find_characters_in(text):
 # character sheet, then their other references. Generation fetches ALL of
 # these for a named character, not just the lead image.
 CHARACTER_REFERENCE_FILES = {
-    "Marvin": ["marvin.jpg", "sheet-marvin.webp", "ref-15-marvin-superhero-suit.jpg", "ref-16-marvin-superhero-suit-full.jpg", "ref-17-marvin-hoodie-full.jpg", "ref-23-marvin-realistic.jpg", "ref-33-marvin-live-action.jpg", "ref-34-marvin-live-action-closeup.jpg"],
+    "Marvin": ["marvin.jpg", "sheet-marvin.webp", "ref-17-marvin-hoodie-full.jpg", "ref-23-marvin-realistic.jpg", "ref-33-marvin-live-action.jpg", "ref-34-marvin-live-action-closeup.jpg"],
     "Luca": ["luca.jpg", "sheet-luca.webp", "ref-01-luca-red-shirt.jpg", "ref-06-luca-red-shirt-closeup.jpg", "sheet-luca-red-shirt.webp", "ref-35-luca-live-action.jpg"],
     "Lucas": ["lucas.jpg", "sheet-lucas.webp"],
     "Timmy": ["timmy.jpg", "sheet-timmy.webp"],
