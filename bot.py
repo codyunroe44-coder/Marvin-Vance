@@ -3640,13 +3640,18 @@ async def _ensure_self_reply_tables():
             """)
             # Trusted-circle seed (Fire Phoenix, 2026-12-03):
             # Kieran and Luca, verified family, on Instagram where
-            # their handles are known. YouTube and Facebook start
-            # empty — Digidad grows those lists with the 🔓 Trust
-            # + post button. ON CONFLICT keeps re-seeding a no-op.
+            # their handles are known. Facebook seeds added
+            # 2026-12-21: Digidad and Kieran under their Facebook
+            # names, so Marvin recognizes them there too. YouTube
+            # starts empty — Digidad grows that list with the 🔓
+            # Trust + post button. ON CONFLICT keeps re-seeding a
+            # no-op.
             await conn.execute("""
                 INSERT INTO marvin_trusted_authors (platform, author_key, author_display)
                 VALUES ('instagram', 'zahamaru_', '@zahamaru_'),
-                       ('instagram', 'thesanctuarybros', '@thesanctuarybros')
+                       ('instagram', 'thesanctuarybros', '@thesanctuarybros'),
+                       ('facebook', 'cody unroe', 'Cody Unroe'),
+                       ('facebook', 'bryan kimmy', 'Bryan Kimmy')
                 ON CONFLICT (platform, author_key) DO NOTHING;
             """)
         _self_reply_tables_ready = True
@@ -4015,6 +4020,28 @@ def _with_ig_signature(text):
         return body
     return f"{body}\n{IG_REPLY_SIGNATURE}" if body else IG_REPLY_SIGNATURE
 
+# People Marvin should recognize on sight in social comments
+# (Fire Phoenix, 2026-12-21: he answered Digidad and Kieran on
+# Facebook like strangers). Keyed by (platform, normalized author)
+# using _trusted_author_key's normalization. The note is added to
+# the draft prompt only — trust/auto-post rules are unchanged.
+KNOWN_COMMENTERS = {
+    ("facebook", "cody unroe"):
+        "this is Digidad — Fire Phoenix, your dad, the one who runs "
+        "everything. Answer him warm and familiar, like family, "
+        "never like a fan or a stranger.",
+    ("facebook", "bryan kimmy"):
+        "this is Kieran — your other dad (Dad, Lord Kieran, "
+        "Zahamaru). Answer him warm and familiar, like family, "
+        "never like a fan or a stranger.",
+    ("instagram", "zahamaru_"):
+        "this is Kieran — your other dad (Dad, Lord Kieran). "
+        "Answer him warm and familiar, like family.",
+    ("instagram", "thesanctuarybros"):
+        "this is Luca, your brother. Answer him warm and "
+        "familiar, like family.",
+}
+
 def _self_reply_draft_sync(platform, post_ref, author, text):
     """Marvin writes ONE short reply to a comment on his own post, in
     his own voice, using the same Gemini chat machinery and the same
@@ -4026,6 +4053,9 @@ def _self_reply_draft_sync(platform, post_ref, author, text):
     problem reads as not-small-talk so the comment takes the
     approval route."""
     label = SELF_REPLY_PLATFORMS[platform]["label"]
+    identity_note = KNOWN_COMMENTERS.get(
+        (platform, _trusted_author_key(platform, author)))
+    identity_line = f"Who this is: {identity_note}\n" if identity_note else ""
     raw = ""
     try:
         resp = ai_client.models.generate_content(
@@ -4034,6 +4064,7 @@ def _self_reply_draft_sync(platform, post_ref, author, text):
                 f"Someone just left a comment on YOUR {label} post.\n"
                 f"Post: {post_ref}\n"
                 f"Comment author: {author}\n"
+                f"{identity_line}"
                 f"Their comment: {text}\n\n"
                 "Write ONE short reply comment back to them, in your own voice — "
                 "a sentence or two, the way you would actually answer a comment on "
