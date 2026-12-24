@@ -360,7 +360,8 @@ async def on_ready():
             digidad_user_id=DIGIDAD_USER_ID,
             send_digidad_dm=_send_digidad_dm,
             get_approvals_channel=_get_reply_approvals_channel,
-            log_activity=log_activity)
+            log_activity=log_activity,
+            record_watch=log_watch_event)
     except Exception as e:
         print(f"marvin_watch setup error: {e}")
     print(f'Marvin Vance is online as {bot.user}')
@@ -923,6 +924,45 @@ async def log_reply_event(message, reply_text, is_dm):
             print(f"Conversation log error: {e}")
     shown = reply_text if len(reply_text) <= 1700 else reply_text[:1700] + " …[full text in the database log]"
     await _mirror_to_monitoring(message.author.id, partner_name, f"**Marvin Vance** — reply to {partner_name} · {_now_et()}\n{shown}")
+
+async def log_watch_event(channel, requester_id, requester_name, request_text, reply_text):
+    """Record a completed Marvin Watch in the conversation log (one
+    brain, Fire Phoenix 2026-12-24): the request as the requester's
+    'message' row and Marvin's review as his 'reply' row, in exactly
+    the shapes log_message_event and log_reply_event use — so a watch
+    he finished is part of the same conversation history as every
+    other turn, not a side record his chat never sees. Called by
+    marvin_watch through the setup() config; never raises."""
+    is_dm = isinstance(channel, discord.DMChannel)
+    shown_name = USER_IDENTITY_OVERRIDES.get(requester_id, requester_name)
+    guild_id = channel.guild.id if getattr(channel, "guild", None) else None
+    channel_name = getattr(channel, "name", None) or "DM"
+    if DB_POOL:
+        try:
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO marvin_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, user_message) VALUES ('message', $1, $2, $3, $4, $5, $6, $7);",
+                    "dm" if is_dm else "server",
+                    guild_id,
+                    channel.id,
+                    channel_name,
+                    requester_id,
+                    shown_name,
+                    request_text,
+                )
+                await conn.execute(
+                    "INSERT INTO marvin_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, marvin_reply, partner_id) VALUES ('reply', $1, $2, $3, $4, $5, $6, $7, $8);",
+                    "dm" if is_dm else "server",
+                    guild_id,
+                    channel.id,
+                    channel_name,
+                    bot.user.id,
+                    "Marvin Vance",
+                    reply_text,
+                    requester_id,
+                )
+        except Exception as e:
+            print(f"Watch conversation log error: {e}")
 
 @bot.event
 async def on_message(message):

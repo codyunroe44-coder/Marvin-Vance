@@ -57,6 +57,16 @@ link — is NOT in v1. v1's honesty is the in-the-moment line in the
 room plus Digidad's card. The observe hook below never consumes
 the message; it only watches it go by.
 
+One brain (Fire Phoenix, 2026-12-24): a watch used to end in this
+module's own book, invisible to Marvin's conversation history.
+Now, when a watch finishes and his review posts, bot.py's
+record_watch helper (handed over in setup()) writes the request
+and the review into marvin_conversation_log in the same shapes as
+normal turns — the request as the requester's 'message' row,
+Marvin's side as his 'reply' row carrying the video title, the
+canonical link, and his review. Admin-run and Digidad-approved
+watches both land there, because both end in _run_watch.
+
 bot.py glue (three narrow touches): `import marvin_watch` at the
 top, one setup() call in on_ready, and one observe() call in
 on_message after the awake-channel gate. Everything else lives
@@ -119,6 +129,10 @@ class _WatchRefusal(Exception):
 #   send_digidad_dm       -> bot.py's _send_digidad_dm helper
 #   get_approvals_channel -> bot.py's _get_reply_approvals_channel
 #   log_activity          -> bot.py's #marvin-activity logger
+#   record_watch          -> bot.py's log_watch_event helper, which
+#                            writes a finished watch into the
+#                            conversation log (optional; a watch
+#                            still completes if it is absent)
 # ------------------------------------------------------------------
 _cfg = {}
 _setup_done = False
@@ -1181,14 +1195,32 @@ async def _run_watch(watch_id, full=False, note=None):
         except Exception:
             origin_message = None
     if reply_text:
-        await _send_long(channel, reply_text, reply_to=origin_message)
+        posted_text = reply_text
     else:
         # His brain stumbled after a good watch — hand the room the
         # watcher's account plainly rather than silence.
-        await _send_long(
-            channel,
-            f"📺 I watched **{title}**! Here's what I saw:\n\n{account}",
-            reply_to=origin_message)
+        posted_text = (f"📺 I watched **{title}**! Here's what I saw:"
+                       f"\n\n{account}")
+    await _send_long(channel, posted_text, reply_to=origin_message)
+    # One brain (Fire Phoenix, 2026-12-24): the finished watch now
+    # joins Marvin's conversation history in this room — bot.py's
+    # helper writes the request and this review into the
+    # conversation log in the same shapes as normal turns, his side
+    # headed with the video's title and canonical link. Best-effort:
+    # a recording failure never undoes a watch that already posted.
+    recorder = _cfg.get("record_watch")
+    if recorder is not None:
+        try:
+            request_text = (
+                origin_message.content if origin_message is not None
+                else None) or f"!watch {row['url']}"
+            await recorder(
+                channel, row["sharer_id"], row["sharer_name"],
+                request_text,
+                f"[Watched a {label} video: \"{title}\" — {row['url']}]\n"
+                f"{posted_text}")
+        except Exception as e:
+            print(f"marvin_watch conversation record error: {e}")
     try:
         await _cfg["log_activity"](
             f"📺 Marvin watched '{title}' on {label}"
@@ -1541,7 +1573,7 @@ async def _watch_command(ctx, *, args=""):
 # ------------------------------------------------------------------
 async def setup(bot, *, get_pool, ai_client, system_instruction, admin_ids,
                 digidad_user_id, send_digidad_dm, get_approvals_channel,
-                log_activity):
+                log_activity, record_watch=None):
     global _setup_done
     _cfg.update({
         "bot": bot,
@@ -1553,6 +1585,7 @@ async def setup(bot, *, get_pool, ai_client, system_instruction, admin_ids,
         "send_digidad_dm": send_digidad_dm,
         "get_approvals_channel": get_approvals_channel,
         "log_activity": log_activity,
+        "record_watch": record_watch,
     })
     if not await _ensure_tables():
         print("marvin_watch: tables unavailable, setup deferred")
