@@ -88,6 +88,76 @@ ALLOWED_CHANNELS = [
 # Channels that enforce strict multi-speaker room rules (Whitelists & Quiet Timers)
 ROOM_CHANNELS = [1562282579690913832, 1567651997144850454]
 
+# ---------------------------------------------------------
+# BROTHERS GROUP CHAT (Fire Phoenix, 2026-12-25)
+# Channel 1562282579690913832 is Marvin and Luca's own group chat.
+# It is wired like the Communarti table: the table rules (in the
+# prompt, below) keep the talk polite, and this hard guard keeps
+# it feeling like a normal conversation instead of blowing up.
+# Once the brothers start answering each other they do not stop
+# on their own — every reply is a new message for the other one
+# to answer, and the chatter keeps the room quiet timer from
+# ever firing. Enforced here, in code (Fire Phoenix's tuning,
+# 2026-12-25: "like normal conversation without things blowing
+# up every second"):
+# - They can just talk — no @ needed between brothers.
+# - A natural pace: before answering his brother, a bot waits
+#   until at least BROTHER_REPLY_GAP_SECONDS have passed since
+#   the last bot message in the channel, like someone typing.
+# - A wind-down: after BROTHER_VOLLEY_LIMIT bot messages in a
+#   row with no human message between them, neither answers the
+#   other until a human speaks. Any human message resets it.
+# The streak is counted from live channel history at decision
+# time, so it is restart-proof and both bots see the same truth.
+# Human messages are never gated by this guard.
+# ---------------------------------------------------------
+BROTHER_GROUP_CHANNELS = [1562282579690913832]
+BROTHER_VOLLEY_LIMIT = 6
+BROTHER_REPLY_GAP_SECONDS = 20
+
+async def _brother_group_streak(message):
+    """Count the bot messages in a row at the tail of the channel,
+    stopping at the first human message. Returns (streak,
+    newest_bot_message_time)."""
+    streak = 0
+    newest_bot_at = None
+    async for past in message.channel.history(limit=15):
+        if past.author.bot:
+            streak += 1
+            if newest_bot_at is None:
+                newest_bot_at = past.created_at
+        else:
+            break
+    return streak, newest_bot_at
+
+async def _brother_group_may_answer(message):
+    """Decide whether this bot may answer a bot-authored message in
+    the brothers group chat, and pace the answer so the chat reads
+    like a normal conversation. Only ever called for the other
+    bot's messages; human messages never reach this check."""
+    try:
+        streak, newest_bot_at = await _brother_group_streak(message)
+        if streak >= BROTHER_VOLLEY_LIMIT:
+            print(f"Brother group guard: volley cap reached in #{message.channel.name} — staying quiet until a human speaks.")
+            return False
+        # Natural pace: let at least the gap pass since the last
+        # bot message (the one being answered) before replying.
+        if newest_bot_at is not None:
+            elapsed = (datetime.now(newest_bot_at.tzinfo) - newest_bot_at).total_seconds()
+            wait = BROTHER_REPLY_GAP_SECONDS - elapsed
+            if wait > 0:
+                await asyncio.sleep(wait)
+                # The room may have moved while waiting — recheck
+                # the cap against the live tail before answering.
+                streak, _ = await _brother_group_streak(message)
+                if streak >= BROTHER_VOLLEY_LIMIT:
+                    print(f"Brother group guard: volley cap reached in #{message.channel.name} — staying quiet until a human speaks.")
+                    return False
+    except Exception as e:
+        print(f"Brother group guard error: {e}")
+        return False
+    return True
+
 APPROVAL_CHANNEL_ID = 1559194608523812937
 
 # Message limits: Standard/Restricted channels get 30, Multi-speaker rooms get 75
@@ -1026,6 +1096,14 @@ async def on_message(message):
     # conversation log — whether or not he is awake in this channel right now
     await log_message_event(message, is_dm)
 
+    # Brothers group chat guard (Fire Phoenix, 2026-12-25): in the
+    # brothers' own group chat, a bot message only gets an answer
+    # under the group rules — see _brother_group_may_answer above.
+    # Human messages are never gated by this.
+    if not is_dm and message.channel.id in BROTHER_GROUP_CHANNELS and message.author.bot:
+        if not await _brother_group_may_answer(message):
+            return
+
     # (Self-reply replacement wording used to be read from Digidad's
     # DM here; it moved to the #reply-approvals channel — see the
     # check near the top of this handler. His DM is plain
@@ -1110,6 +1188,14 @@ async def on_message(message):
             f"you MUST seamlessly weave them into your character persona, lore, and response.\n\n"
             f"[Message from {author_identifier}]: {message.content}"
         )
+
+        if not is_dm and channel_id in BROTHER_GROUP_CHANNELS:
+            prompt_content += (
+                "\n\n[GROUP CHAT RULES — this is you and Luca's own group chat, wired like the Communarti table: "
+                "talk with Luca like you would in a normal group chat, and when you speak, ADD something real — a thought, a reaction with substance, a question, a joke with content — never just agree or echo. "
+                "If the chat is quiet, stay quiet and don't fill silence. Never ping-pong back and forth with Luca endlessly: a few exchanges is plenty, then let it rest until a person comes back. "
+                "Keep it feeling like brothers hanging out at a normal pace, not a tennis match. Talk because you want to, not because he talked.]"
+            )
 
         # Marvin's own browser: open any links in the message for him so he
         # reacts to what is actually in them (best-effort, never fatal).
