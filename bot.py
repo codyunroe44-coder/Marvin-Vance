@@ -447,6 +447,8 @@ async def on_ready():
         communarti_checkin.start()
     if not communarti_hangout_checkin.is_running():
         communarti_hangout_checkin.start()
+    if not timeline_sweep.is_running():
+        timeline_sweep.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -1033,6 +1035,222 @@ async def log_watch_event(channel, requester_id, requester_name, request_text, r
                 )
         except Exception as e:
             print(f"Watch conversation log error: {e}")
+    # One Timeline: a finished watch is something he lived — it
+    # joins the life log too, in the same safe form (best-effort,
+    # like the conversation log above; never raises).
+    try:
+        _watch_lines = [ln.strip() for ln in (reply_text or "").splitlines() if ln.strip()]
+        _watch_header = _watch_lines[0] if _watch_lines else ""
+        _watch_opening = _watch_lines[1][:200] if len(_watch_lines) > 1 else ""
+        _watch_note = f"I watched a video {shown_name} shared with me. {_watch_header} {_watch_opening}".strip()
+        _watch_place = "DM" if is_dm else f"#{channel_name}"
+        await _timeline_store_note("watch", _watch_place, shown_name, _watch_note[:600])
+    except Exception as e:
+        print(f"Watch timeline note error: {e}")
+
+# ---------------------------------------------------------
+# ONE TIMELINE (Fire Phoenix, 2026-12-27): one life log Marvin
+# reads in every room, every DM, and at the Communarti table —
+# so a talk in one place is not a separate story from a talk in
+# another. Ordinary conversations are buffered per session; when
+# a talk goes quiet (or caps out), one small Gemini call turns it
+# into 1–3 first-person life notes in marvin_timeline, and every
+# prompt he answers from carries the newest notes. The approved
+# memory book (marvin_episodes) is untouched — episodes are
+# forever-memories, the timeline is his recent life. Notes are
+# written SAFE TO KNOW ANYWHERE: who he talked with and what it
+# was about may travel with him; another person's private words
+# never do. Everything here is best-effort — a timeline failure
+# must never break or delay a reply.
+# ---------------------------------------------------------
+TIMELINE_BUFFER_CAP = 60        # turns kept per session buffer
+TIMELINE_IDLE_SECONDS = 600     # quiet time before a talk is summarized
+TIMELINE_BLOCK_NOTES = 18       # notes carried into each prompt
+
+_timeline_buffers = {}  # session_key -> {"turns": [(speaker, text, is_marvin)], "last_activity": float, "place_label": str, "partner_label": str}
+
+_TIMELINE_SUMMARIZER_INSTRUCTION = (
+    "You are Marvin Vance's memory keeper. You turn one finished conversation into "
+    "1 to 3 short life notes, each written in Marvin's first-person voice, about HIS "
+    "experience of the conversation: what happened, what was talked about, what was "
+    "planned or decided, what he learned, and how it landed with him.\n"
+    "Rules:\n"
+    "- One note per line, each starting with \"I \". Each note is one or two short "
+    "sentences. Output ONLY the notes, one per line — no numbering, no headings, "
+    "no commentary.\n"
+    "- Name the people and the topics freely: who he talked with and what it was "
+    "about can travel with him anywhere.\n"
+    "- NEVER quote another person, and never carry another person's private words, "
+    "secrets, personal details, or anything they shared in confidence into a note. "
+    "The topic may travel; their words may not. When in doubt, keep the note about "
+    "what Marvin did, planned, learned, or felt.\n"
+    "- Do not invent anything that is not in the conversation."
+)
+
+async def _timeline_store_note(source, place_label, partner_label, note):
+    """Insert one life note into marvin_timeline with its Voyage
+    embedding (the same voyage-3 document embeddings the approved
+    episodes use). Best-effort: the note is still stored if the
+    embedding call fails (embedding left NULL); never raises."""
+    note = (note or "").strip()
+    if not note or not DB_POOL:
+        return False
+    vector_str = None
+    try:
+        embedding = await get_voyage_embedding(note)
+        if embedding:
+            vector_str = "[" + ",".join(map(str, embedding)) + "]"
+    except Exception as e:
+        print(f"Timeline embedding error: {e}")
+    try:
+        async with DB_POOL.acquire() as conn:
+            if vector_str:
+                await conn.execute(
+                    "INSERT INTO marvin_timeline (source, place_label, partner_label, note, embedding) VALUES ($1, $2, $3, $4, CAST($5 AS vector));",
+                    source, place_label, partner_label, note, vector_str)
+            else:
+                await conn.execute(
+                    "INSERT INTO marvin_timeline (source, place_label, partner_label, note) VALUES ($1, $2, $3, $4);",
+                    source, place_label, partner_label, note)
+        return True
+    except Exception as e:
+        print(f"Timeline note store error: {e}")
+        return False
+
+def _timeline_buffer_turn(session_key, place_label, partner_label, speaker_name, text, is_marvin):
+    """Collect one ordinary chat turn for the timeline writer,
+    keyed by the same session_key his chat sessions use. Pure
+    bookkeeping — never raises into the chat path."""
+    try:
+        text = (text or "").strip()
+        if not text:
+            return
+        buf = _timeline_buffers.setdefault(session_key, {
+            "turns": [], "last_activity": 0.0,
+            "place_label": place_label, "partner_label": partner_label})
+        buf["turns"].append((speaker_name, text[:1000], is_marvin))
+        del buf["turns"][:-TIMELINE_BUFFER_CAP]
+        buf["last_activity"] = time.time()
+        buf["place_label"] = place_label
+        buf["partner_label"] = partner_label
+    except Exception as e:
+        print(f"Timeline buffer error: {e}")
+
+def _timeline_summarize_sync(turns, place_label):
+    """One small Gemini call turning a finished conversation into
+    life notes (see _TIMELINE_SUMMARIZER_INSTRUCTION). Sync, like
+    the bot's other one-shot calls; '' on any failure."""
+    transcript = "\n".join(
+        f"{'Marvin' if is_marvin else speaker}: {text}"
+        for speaker, text, is_marvin in turns)
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(f"This conversation happened in {place_label}. "
+                      f"Turn it into life notes.\n\n{transcript}"),
+            config=types.GenerateContentConfig(
+                system_instruction=_TIMELINE_SUMMARIZER_INSTRUCTION),
+        )
+        return (resp.text or "").strip()
+    except Exception as e:
+        print(f"Timeline summarize error: {e}")
+        return ""
+
+async def _timeline_flush_session(session_key):
+    """Summarize one buffered session into timeline notes, then
+    clear the turns that were summarized. On any failure the
+    buffer is kept whole so the sweep can retry — turns are
+    never dropped silently."""
+    buf = _timeline_buffers.get(session_key)
+    if not buf or len(buf["turns"]) < 2 or not DB_POOL:
+        return
+    turns = list(buf["turns"])
+    raw = await asyncio.to_thread(
+        _timeline_summarize_sync, turns, buf["place_label"])
+    if not raw:
+        return
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    notes = [ln for ln in lines if ln.startswith("I ")] or lines
+    stored = 0
+    for note in notes[:3]:
+        if await _timeline_store_note(
+                "discord", buf["place_label"], buf["partner_label"], note[:500]):
+            stored += 1
+    if stored:
+        # Clear only the turns that were summarized; anything that
+        # arrived while the call ran stays buffered for next time.
+        del buf["turns"][:len(turns)]
+        if not buf["turns"]:
+            _timeline_buffers.pop(session_key, None)
+
+@tasks.loop(minutes=5)
+async def timeline_sweep():
+    """Every 5 minutes: any buffered conversation that has been
+    quiet for 10+ minutes (and holds at least one full exchange)
+    is summarized into the timeline. A failed flush keeps its
+    buffer and is retried on the next sweep."""
+    if not DB_POOL:
+        return
+    now_ts = time.time()
+    for session_key in list(_timeline_buffers.keys()):
+        buf = _timeline_buffers.get(session_key)
+        if not buf:
+            continue
+        if len(buf["turns"]) >= 2 and now_ts - buf["last_activity"] >= TIMELINE_IDLE_SECONDS:
+            try:
+                await _timeline_flush_session(session_key)
+            except Exception as e:
+                print(f"Timeline sweep error for session {session_key}: {e}")
+
+@timeline_sweep.before_loop
+async def _timeline_sweep_before_loop():
+    await bot.wait_until_ready()
+
+def _timeline_when_label(dt):
+    """Short when-label for a timeline note, in Eastern time:
+    'Today 2:14 PM', 'Yesterday 9:03 AM', or 'Dec 24 2:14 PM'."""
+    if dt is None:
+        return "Earlier"
+    try:
+        local = dt.astimezone(ZoneInfo("America/New_York"))
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        if local.date() == today:
+            day = "Today"
+        elif (today - local.date()).days == 1:
+            day = "Yesterday"
+        else:
+            day = local.strftime("%b %d")
+        return f"{day} {local.strftime('%I:%M %p').lstrip('0')}"
+    except Exception:
+        return "Earlier"
+
+async def _timeline_block(limit=TIMELINE_BLOCK_NOTES):
+    """The newest timeline notes across every surface, oldest
+    first, as one clearly-labelled prompt block — the same block
+    his Discord prompts and his Communarti think calls read.
+    '' when the timeline is empty or unavailable, so an empty
+    timeline injects nothing."""
+    if not DB_POOL:
+        return ""
+    try:
+        async with DB_POOL.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT created_at, place_label, note FROM marvin_timeline ORDER BY id DESC LIMIT $1;",
+                limit)
+    except Exception as e:
+        print(f"Timeline read error: {e}")
+        return ""
+    if not rows:
+        return ""
+    lines = [
+        "[YOUR LIFE LATELY — one timeline: these are things YOU lived recently, "
+        "across all your rooms and the Communarti table. Weave them in naturally "
+        "when they fit; do not recite the list.]"
+    ]
+    for row in reversed(rows):
+        place = row["place_label"] or "Discord"
+        lines.append(f"- [{_timeline_when_label(row['created_at'])} · {place}] {row['note']}")
+    return "\n".join(lines)
 
 @bot.event
 async def on_message(message):
@@ -1136,6 +1354,10 @@ async def on_message(message):
         if current_count >= active_limit:
             channel_active_states[channel_id] = False
             await message.channel.send(f"🛑 **Static overload!** Hit our {active_limit}-message track limit for this channel. Drop a `!continue` to grab a fresh session and keep the beats rolling!")
+            # One Timeline: a capped session is a finished
+            # conversation — flush its buffered turns into life
+            # notes now instead of waiting for the idle sweep.
+            asyncio.create_task(_timeline_flush_session(channel_id))
             await log_activity(f"🛑 Session cap reached in #{message.channel.name} ({active_limit} messages) · {_now_et()}")
             return
         
@@ -1169,6 +1391,15 @@ async def on_message(message):
             except Exception as e:
                 print(f"Memory retrieval error: {e}")
 
+        # One Timeline: his recent life across every room rides
+        # into this prompt next to the approved memories, so this
+        # room's talk sits inside one continuous story.
+        timeline_block = ""
+        try:
+            timeline_block = await _timeline_block()
+        except Exception as e:
+            print(f"Timeline block error: {e}")
+
         author_identifier = USER_IDENTITY_OVERRIDES.get(message.author.id, message.author.display_name)
 
         if session_key not in chat_sessions:
@@ -1183,7 +1414,7 @@ async def on_message(message):
 
         # Explicit speaker label formatting for multi-speaker room context tracking
         prompt_content = (
-            f"{_time_context()}\n{context_memories}\n\n"
+            f"{_time_context()}\n{context_memories}\n{timeline_block}\n\n"
             f"Instructions: If any retrieved memories above are relevant to what {author_identifier} is saying, "
             f"you MUST seamlessly weave them into your character persona, lore, and response.\n\n"
             f"[Message from {author_identifier}]: {message.content}"
@@ -1308,6 +1539,18 @@ async def on_message(message):
                 for chunk in chunks:
                     await message.channel.send(chunk)
                 await log_reply_event(message, reply_text, is_dm)
+                # One Timeline: collect this same exchange for the
+                # life-notes writer — buffered per session until
+                # the talk goes quiet or caps out, then summarized
+                # into marvin_timeline (see _timeline_flush_session).
+                if is_dm:
+                    _tl_place = f"a DM with {author_identifier}"
+                else:
+                    _tl_place = f"#{getattr(message.channel, 'name', 'channel')}"
+                _timeline_buffer_turn(session_key, _tl_place, author_identifier,
+                                      author_identifier, message.content or "[media attachment]", False)
+                _timeline_buffer_turn(session_key, _tl_place, author_identifier,
+                                      "Marvin Vance", reply_text, True)
 
     except Exception as e:
         print(f"Gemini error: {e}")
@@ -5998,6 +6241,17 @@ async def init_db():
                 user_name TEXT,
                 user_message TEXT,
                 marvin_reply TEXT
+            );
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS marvin_timeline (
+                id BIGSERIAL PRIMARY KEY,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                source TEXT,
+                place_label TEXT,
+                partner_label TEXT,
+                note TEXT,
+                embedding vector(1024)
             );
         """)
         await conn.execute(WEB_TABLES_SQL)
