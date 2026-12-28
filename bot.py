@@ -2712,16 +2712,22 @@ async def ytreply(ctx, *, args: str = None):
 
 # ---------------------------------------------------------
 # INSTAGRAM API — comments + stats (Fire Phoenix, 2026-12-03)
-# Marvin is connected to the @firephoenix20067 Instagram account
-# (the joint Digidad + Marvin account, a professional Creator
-# account) through the Meta Graph API. Meta's newer apps cannot
-# use the classic Instagram Login, so this module uses Facebook
-# Login for Business (Unified Login): the consent is granted
-# through the app's Unified Login configuration (IG_CONFIG_ID),
-# the code is exchanged at graph.facebook.com's oauth/access_token
-# endpoint, and every data call runs against graph.facebook.com
-# for the Instagram account id stored at link time
-# (IG_USER_ID_DEFAULT until then). Granted scopes: instagram_basic
+# Marvin is connected to a professional Instagram account through
+# the Meta Graph API — originally the joint @firephoenix20067
+# account, switched to Marvin's own @marvinvance107 on 2026-12-28.
+# Meta's newer apps cannot use the classic Instagram Login, so
+# this module uses Facebook Login for Business (Unified Login):
+# the consent is granted through the app's Unified Login
+# configuration (IG_CONFIG_ID), the code is exchanged at
+# graph.facebook.com's oauth/access_token endpoint, and every data
+# call runs against graph.facebook.com for the Instagram account
+# id stored at link time. That id is DISCOVERED at link time: the
+# link walks the Pages the consenting user manages and takes the
+# Instagram account connected to a Page (preferring
+# @marvinvance107, then the account on the "Marvin Vance" Page);
+# IG_USER_ID_DEFAULT is only the pre-link fallback the readers use
+# until a link has stored the discovered id. Granted scopes:
+# instagram_basic
 # and instagram_manage_comments. Account/post stats and new
 # comments are read, and Digidad posts Marvin's dictated replies
 # through !igreply. There is deliberately NO media-posting and NO
@@ -3086,6 +3092,55 @@ async def iglink(ctx, *, code: str = None):
         print(f"iglink identity check failed: {err}")
         await ctx.send(f"🔗 Meta would not confirm the linked account: `{err}`.")
         return
+    # Step 4: discover which Instagram account this link is for. The
+    # consent only proves the Facebook user; the account Marvin reads
+    # and replies on is the Instagram account connected to one of the
+    # Pages that user manages. Walk the Pages and collect every
+    # connected instagram_business_account.
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{IG_API_BASE}/me/accounts", params={
+                "access_token": long_token,
+                "fields": "name,instagram_business_account{id,username}",
+                "limit": 100,
+            }) as resp:
+                pages_data = await resp.json()
+    except Exception as e:
+        print(f"iglink account discovery error: {e}")
+        await ctx.send("🔗 Meta confirmed the login, but looking up the connected Instagram account glitched. Your current link is untouched — try again with a fresh code.")
+        return
+    if pages_data.get("error"):
+        err = (pages_data.get("error") or {}).get("type") or "unknown error"
+        print(f"iglink account discovery failed: {err}")
+        await ctx.send(f"🔗 Meta wouldn't list your Pages: `{err}`. Your current link is untouched.")
+        return
+    ig_candidates = []
+    for page in pages_data.get("data") or []:
+        iba = page.get("instagram_business_account") or {}
+        if iba.get("id"):
+            ig_candidates.append({
+                "ig_user_id": str(iba["id"]),
+                "username": iba.get("username") or "",
+                "page_name": page.get("name") or "",
+            })
+    if not ig_candidates:
+        await ctx.send("🔗 That login worked, but none of your Facebook Pages has an Instagram account connected to it — and the API can only reach Instagram through a Page link. Connect the new Instagram to a Facebook Page first (Instagram app → Settings → Accounts Center, or the Page's settings), then run `!iglink` again with a fresh code. Your current link is untouched.")
+        return
+    if len(ig_candidates) == 1:
+        chosen = ig_candidates[0]
+    else:
+        chosen = next((c for c in ig_candidates
+                       if c["username"].lower() == "marvinvance107"), None)
+        if chosen is None:
+            chosen = next((c for c in ig_candidates
+                           if c["page_name"] == "Marvin Vance"), None)
+        if chosen is None:
+            names = ", ".join(f"@{c['username']}" if c["username"] else c["ig_user_id"]
+                              for c in ig_candidates)
+            await ctx.send(f"🔗 I found more than one Instagram account connected to your Pages ({names}) and none of them is the one I was told to pick. Nothing was stored — your current link is untouched. Tell Phoenix which one is Marvin's!")
+            return
+    linked_ig_id = chosen["ig_user_id"]
+    linked_ig_username = chosen["username"]
     if not await _ensure_instagram_tables():
         await ctx.send("🔗 Instagram said yes, but my database is offline so I couldn't store the link. Tell Phoenix!")
         return
@@ -3098,13 +3153,14 @@ async def iglink(ctx, *, code: str = None):
                    VALUES (1, $1, $2, $3, now())
                    ON CONFLICT (id) DO UPDATE SET access_token = EXCLUDED.access_token,
                        ig_user_id = EXCLUDED.ig_user_id, expires_at = EXCLUDED.expires_at, updated_at = now();""",
-                long_token, IG_USER_ID_DEFAULT, expires_at)
+                long_token, linked_ig_id, expires_at)
     except Exception as e:
         print(f"iglink store error: {e}")
         await ctx.send("🔗 Instagram said yes, but storing the link glitched. Tell Phoenix!")
         return
-    await ctx.send("🔗✅ **Instagram is linked!** The @firephoenix20067 account is connected for comments and stats. `!igstats` and `!igcomments` are ready.")
-    await log_activity("🔗 Marvin's Instagram account (@firephoenix20067) was linked via the API (comments + stats).")
+    linked_label = f"@{linked_ig_username}" if linked_ig_username else "the Page-connected"
+    await ctx.send(f"🔗✅ **Instagram is linked!** The {linked_label} account is connected for comments and stats. `!igstats` and `!igcomments` are ready.")
+    await log_activity(f"🔗 Marvin's Instagram account ({linked_label}) was linked via the API (comments + stats).")
 
 @bot.command(name="igstats")
 async def igstats(ctx):
