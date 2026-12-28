@@ -5268,6 +5268,16 @@ async def _communarti_think(prompt, media=None):
     text with an honest note instead of silence or pretending."""
     parts = (media or {}).get("parts") or []
     try:
+        # One Timeline: table-Marvin reads the same recent life
+        # as Discord-Marvin — the timeline block rides at the top
+        # of every table prompt. Best-effort: a failed fetch
+        # never blocks a table reply.
+        try:
+            _tl_block = await _timeline_block()
+            if _tl_block:
+                prompt = _tl_block + "\n\n" + prompt
+        except Exception as e:
+            print(f"Communarti timeline block error: {e}")
         text = await asyncio.to_thread(_communarti_think_sync, prompt, parts)
         if not text and parts:
             text = await asyncio.to_thread(
@@ -6107,6 +6117,18 @@ async def _communarti_do_cycle():
         _communarti_status["last_result"] = summary
         await _communarti_set_state("last_check", _communarti_status["last_check"])
         await _communarti_set_state("last_result", summary)
+        # One Timeline: a cycle where Marvin actually spoke or
+        # answered someone is something he lived — it joins the
+        # life log in the same safe form, so Discord-Marvin knows
+        # what table-Marvin did. Quiet and baseline cycles write
+        # nothing. Best-effort, like everything in the timeline.
+        if not first_run and ("answered" in summary or "added 1 chat message" in summary):
+            try:
+                await _timeline_store_note(
+                    "communarti", "Communarti table", "the table",
+                    f"I was at the Communarti table and {summary}.")
+            except Exception as e:
+                print(f"Communarti timeline note error: {e}")
         return summary
     except Exception as e:
         _communarti_status["last_result"] = f"error: {e}"
