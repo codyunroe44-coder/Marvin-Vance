@@ -1054,8 +1054,10 @@ async def log_watch_event(channel, requester_id, requester_name, request_text, r
 # so a talk in one place is not a separate story from a talk in
 # another. Ordinary conversations are buffered per session; when
 # a talk goes quiet (or caps out), one small Gemini call turns it
-# into 1–3 first-person life notes in marvin_timeline, and every
-# prompt he answers from carries the newest notes. The approved
+# into ONE detailed first-person life story in marvin_timeline —
+# who was there, what was actually talked about, what he said,
+# planned and decided, and how it landed — and every prompt he
+# answers from carries the newest stories. The approved
 # memory book (marvin_episodes) is untouched — episodes are
 # forever-memories, the timeline is his recent life. Notes are
 # written SAFE TO KNOW ANYWHERE: who he talked with and what it
@@ -1065,26 +1067,28 @@ async def log_watch_event(channel, requester_id, requester_name, request_text, r
 # ---------------------------------------------------------
 TIMELINE_BUFFER_CAP = 60        # turns kept per session buffer
 TIMELINE_IDLE_SECONDS = 600     # quiet time before a talk is summarized
-TIMELINE_BLOCK_NOTES = 18       # notes carried into each prompt
+TIMELINE_BLOCK_NOTES = 12       # stories carried into each prompt
 
 _timeline_buffers = {}  # session_key -> {"turns": [(speaker, text, is_marvin)], "last_activity": float, "place_label": str, "partner_label": str}
 
 _TIMELINE_SUMMARIZER_INSTRUCTION = (
-    "You are Marvin Vance's memory keeper. You turn one finished conversation into "
-    "1 to 3 short life notes, each written in Marvin's first-person voice, about HIS "
-    "experience of the conversation: what happened, what was talked about, what was "
-    "planned or decided, what he learned, and how it landed with him.\n"
+    "You are Marvin Vance's memory keeper. You turn raw material from one stretch "
+    "of his life — a finished conversation, or a visit somewhere — into ONE detailed "
+    "story, written in Marvin's first-person voice, the way he would recount his day: "
+    "who was there, where it happened, what was actually talked about in substance, "
+    "what HE said, planned, decided, or joked about, and how it landed with him.\n"
     "Rules:\n"
-    "- One note per line, each starting with \"I \". Each note is one or two short "
-    "sentences. Output ONLY the notes, one per line — no numbering, no headings, "
-    "no commentary.\n"
-    "- Name the people and the topics freely: who he talked with and what it was "
-    "about can travel with him anywhere.\n"
+    "- Output ONLY the story: one paragraph of roughly 80 to 160 words in the first "
+    "person. No headings, no numbering, no commentary, no line breaks.\n"
+    "- Be specific: name the people, the place, and the real topics and details from "
+    "the material. A story that could be about anything is a failed story.\n"
     "- NEVER quote another person, and never carry another person's private words, "
-    "secrets, personal details, or anything they shared in confidence into a note. "
-    "The topic may travel; their words may not. When in doubt, keep the note about "
-    "what Marvin did, planned, learned, or felt.\n"
-    "- Do not invent anything that is not in the conversation."
+    "secrets, personal details, or anything they shared in confidence into the story. "
+    "The detail covers events, topics, and Marvin's own words and plans — for "
+    "anything private someone else shared, keep only the safe shape of it (that you "
+    "talked, what it meant to you), never their words or details. When in doubt, "
+    "keep the story about what Marvin did, planned, learned, or felt.\n"
+    "- Do not invent anything that is not in the material."
 )
 
 async def _timeline_store_note(source, place_label, partner_label, note):
@@ -1136,18 +1140,17 @@ def _timeline_buffer_turn(session_key, place_label, partner_label, speaker_name,
     except Exception as e:
         print(f"Timeline buffer error: {e}")
 
-def _timeline_summarize_sync(turns, place_label):
-    """One small Gemini call turning a finished conversation into
-    life notes (see _TIMELINE_SUMMARIZER_INSTRUCTION). Sync, like
-    the bot's other one-shot calls; '' on any failure."""
-    transcript = "\n".join(
-        f"{'Marvin' if is_marvin else speaker}: {text}"
-        for speaker, text, is_marvin in turns)
+def _timeline_story_sync(material, place_label):
+    """One small Gemini call turning raw material — a Discord
+    conversation transcript, or a Communarti cycle's collected
+    moments — into ONE detailed first-person life story (see
+    _TIMELINE_SUMMARIZER_INSTRUCTION). Sync, like the bot's
+    other one-shot calls; '' on any failure."""
     try:
         resp = ai_client.models.generate_content(
             model='gemini-3.6-flash',
-            contents=(f"This conversation happened in {place_label}. "
-                      f"Turn it into life notes.\n\n{transcript}"),
+            contents=(f"This happened in {place_label}. "
+                      f"Turn it into one detailed life story.\n\n{material}"),
             config=types.GenerateContentConfig(
                 system_instruction=_TIMELINE_SUMMARIZER_INSTRUCTION),
         )
@@ -1156,28 +1159,32 @@ def _timeline_summarize_sync(turns, place_label):
         print(f"Timeline summarize error: {e}")
         return ""
 
+def _timeline_summarize_sync(turns, place_label):
+    """Build the transcript of one finished Discord conversation
+    and turn it into its detailed life story."""
+    transcript = "\n".join(
+        f"{'Marvin' if is_marvin else speaker}: {text}"
+        for speaker, text, is_marvin in turns)
+    return _timeline_story_sync(transcript, place_label)
+
 async def _timeline_flush_session(session_key):
-    """Summarize one buffered session into timeline notes, then
-    clear the turns that were summarized. On any failure the
-    buffer is kept whole so the sweep can retry — turns are
-    never dropped silently."""
+    """Turn one buffered session into ONE detailed life story in
+    the timeline, then clear the turns that were storied. On any
+    failure the buffer is kept whole so the sweep can retry —
+    turns are never dropped silently."""
     buf = _timeline_buffers.get(session_key)
     if not buf or len(buf["turns"]) < 2 or not DB_POOL:
         return
     turns = list(buf["turns"])
     raw = await asyncio.to_thread(
         _timeline_summarize_sync, turns, buf["place_label"])
-    if not raw:
+    # One paragraph, whatever line breaks the model used.
+    story = " ".join((raw or "").split())
+    if not story:
         return
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    notes = [ln for ln in lines if ln.startswith("I ")] or lines
-    stored = 0
-    for note in notes[:3]:
-        if await _timeline_store_note(
-                "discord", buf["place_label"], buf["partner_label"], note[:500]):
-            stored += 1
-    if stored:
-        # Clear only the turns that were summarized; anything that
+    if await _timeline_store_note(
+            "discord", buf["place_label"], buf["partner_label"], story[:1200]):
+        # Clear only the turns that were storied; anything that
         # arrived while the call ran stays buffered for next time.
         del buf["turns"][:len(turns)]
         if not buf["turns"]:
@@ -5176,6 +5183,27 @@ _communarti_disabled_noted = False
 _communarti_status = {"last_check": None, "last_result": "not run yet"}
 _communarti_cycle_lock = asyncio.Lock()
 
+# One Timeline, Communarti side (2026-12-27): the real material
+# of one check-in cycle — who talked to Marvin, what they said,
+# what he answered — collected as the cycle's work happens, so
+# the cycle's timeline story is written from what was actually
+# said, not from the one-line status summary. Reset at the top
+# of every _communarti_cycle; cycles are serialized by the lock
+# above, so one shared list is safe. Best-effort bookkeeping —
+# collecting must never break a table cycle.
+_communarti_cycle_material = []
+
+def _communarti_collect(entry):
+    """Add one moment to this cycle's timeline material. Pure
+    bookkeeping — never raises into the cycle."""
+    try:
+        entry = (entry or "").strip()
+        if entry:
+            _communarti_cycle_material.append(entry)
+            del _communarti_cycle_material[:-20]
+    except Exception as e:
+        print(f"Communarti timeline collect error: {e}")
+
 COMMUNARTI_TABLE_CONTEXT = """
 
 ---
@@ -5415,6 +5443,9 @@ async def _communarti_answer_notification(session, notif):
         if status in (200, 201):
             await log_activity(f"🌐 Communarti: Marvin replied in forum topic {topic_id} (HTTP {status}) · {_now_et()}")
             await _communarti_mark_read(session, notif.get("id"))
+            _communarti_collect(
+                f'In the forum topic "{title}", {asker} wrote: "{post_text[:400]}" '
+                f'— Marvin replied: "{reply[:400]}"')
             return True
     return False
 
@@ -5584,6 +5615,10 @@ async def _communarti_answer_topic_link(session, m, link):
             "Already checked that one and posted in the topic earlier!")
         if said:
             await log_activity(f"🌐 Communarti: Marvin told chat he already replied in topic {topic_id} · {_now_et()}")
+        _communarti_collect(
+            f'{who} tagged Marvin in chat with a link to the forum topic "{title}". '
+            f'{target_who} had posted there: "{_communarti_strip_html(target.get("cooked", ""))[:400]}" '
+            f'— Marvin had already replied in that topic earlier, and told chat so.')
         return said
     reply = await _communarti_think(
         f"{who} tagged you in communarti main chat and linked the forum topic \"{title}\" "
@@ -5613,6 +5648,10 @@ async def _communarti_answer_topic_link(session, m, link):
         "Checked it and posted in the topic!")
     if said:
         await log_activity(f"🌐 Communarti: Marvin answered a mention in main chat (HTTP 200) · {_now_et()}")
+    _communarti_collect(
+        f'{who} tagged Marvin in chat with a link to the forum topic "{title}". '
+        f'{target_who} had posted there: "{_communarti_strip_html(target.get("cooked", ""))[:400]}" '
+        f'— Marvin replied in the topic: "{reply[:400]}"')
     return said
 
 # Communarti chat media (2026-12-14): Marvin actually sees
@@ -5976,6 +6015,9 @@ async def _communarti_chat(session, first_run, hangout=False):
             status = await _communarti_post_chat(session, reply, in_reply_to_id=m.get("id"))
             if status in (200, 201):
                 await log_activity(f"🌐 Communarti: Marvin answered a mention in main chat (HTTP {status}) · {_now_et()}")
+                _communarti_collect(
+                    f'In main chat, {_who(m)} said: "{_text(m)[:400]}" '
+                    f'— Marvin replied: "{reply[:400]}"')
                 return 1, 0, False, False
         return 0, 0, False, False
     media = await _communarti_collect_media(
@@ -6026,12 +6068,18 @@ async def _communarti_chat(session, first_run, hangout=False):
             if not hangout:
                 await _communarti_set_state("last_proactive_at", time.time())
             await log_activity(f"🌐 Communarti: Marvin joined main chat with something to add (HTTP {status}) · {_now_et()}")
+            _communarti_collect(
+                f'Marvin jumped into main chat on his own and posted: "{reply[:400]}"')
             return 0, 1, False, False
     return 0, 0, False, False
 
 async def _communarti_cycle(session, first_run, hangout=False):
     """One full check-in. Returns a short summary of what it did,
     for !communarti and the persisted status."""
+    # Fresh timeline material for this cycle (see
+    # _communarti_collect); whatever the last cycle left behind
+    # was already storied or is gone with it.
+    _communarti_cycle_material.clear()
     forum_answers = 0
     notif_data = await _communarti_get(session, "/notifications.json")
     notifications = (notif_data or {}).get("notifications", []) if notif_data else []
@@ -6119,14 +6167,31 @@ async def _communarti_do_cycle():
         await _communarti_set_state("last_result", summary)
         # One Timeline: a cycle where Marvin actually spoke or
         # answered someone is something he lived — it joins the
-        # life log in the same safe form, so Discord-Marvin knows
-        # what table-Marvin did. Quiet and baseline cycles write
-        # nothing. Best-effort, like everything in the timeline.
-        if not first_run and ("answered" in summary or "added 1 chat message" in summary):
+        # life log as ONE detailed story written from the cycle's
+        # collected material (who talked to him, what they said,
+        # what he answered), so Discord-Marvin knows what
+        # table-Marvin actually talked about, not just that he
+        # was there. Quiet and baseline cycles collect nothing
+        # and write nothing. The old summary line remains only
+        # as a backstop if the story could not be written.
+        # Best-effort, like everything in the timeline.
+        if not first_run:
             try:
-                await _timeline_store_note(
-                    "communarti", "Communarti table", "the table",
-                    f"I was at the Communarti table and {summary}.")
+                _tl_stored = False
+                if _communarti_cycle_material:
+                    _tl_raw = await asyncio.to_thread(
+                        _timeline_story_sync,
+                        "\n".join(_communarti_cycle_material),
+                        "the Communarti table")
+                    _tl_story = " ".join((_tl_raw or "").split())
+                    if _tl_story:
+                        _tl_stored = await _timeline_store_note(
+                            "communarti", "Communarti table", "the table",
+                            _tl_story[:1200])
+                if not _tl_stored and ("answered" in summary or "added 1 chat message" in summary):
+                    await _timeline_store_note(
+                        "communarti", "Communarti table", "the table",
+                        f"I was at the Communarti table and {summary}.")
             except Exception as e:
                 print(f"Communarti timeline note error: {e}")
         return summary
