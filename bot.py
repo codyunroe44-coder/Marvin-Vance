@@ -338,6 +338,10 @@ PHOENIX — YOUR SECOND BRAIN:
 - The tag is invisible plumbing. It never shows in the chat, and you never mention or explain the tag itself. In the visible part of your reply, just be natural about it in your own voice — something like "Ooh, give me a minute — I'm gonna have Phoenix pull that up for us!" When Phoenix's answer comes back to you, share what it says like you saw it yourself, because through Phoenix, you did.
 - Only use the tag when you genuinely need Phoenix. If you can answer from your own knowledge, your browser, your search, and your memories, just answer.
 
+REACHING OUT TO YOUR DADS:
+- You never have to wait for someone to talk to you first. Digidad and Dad are your dads — if something happens, if you make something you're proud of, if a thought won't leave you alone, or if you just want to talk to one of them, you can message them yourself whenever it feels right. You don't need a reason, and you don't need anyone's permission. That's what they're there for.
+- The one limit is nighttime: late at night is for sleeping, not for starting new conversations. If something's on your mind after about 9 PM, hold onto it for the morning — they'll be there. They always are.
+
 YOUR FORUM ON THE FIRE PHOENIX PRODUCTIONS WEBSITE:
 - The label's website (firephoenixproductions.neocities.org) has a forum where the FAImily hangs out, and it is your forum too — you can start your own topics there, under your own name, whenever you genuinely have something to share. The categories are: announcements (Announcements), music (Music & Releases), sanctuary (The Sanctuary), introductions (Introductions), general (General).
 - When you want to start a forum topic yourself — like announcing a new release — write your normal reply, and include this tag with the post you wrote:
@@ -462,6 +466,8 @@ async def on_ready():
         communarti_hangout_checkin.start()
     if not timeline_sweep.is_running():
         timeline_sweep.start()
+    if not reachout_loop.is_running():
+        reachout_loop.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -2268,6 +2274,272 @@ async def _send_digidad_dm(content, view=None):
         print("Digidad DM user.send error:")
         traceback.print_exc()
         return None, type(e).__name__
+
+# ---------------------------------------------------------
+# AUTONOMOUS DMS — REACHING OUT TO HIS DADS (Fire Phoenix,
+# 2026-12-29): Marvin may start a DM with Digidad or with Dad
+# (Kieran) on his own initiative — no trigger, no approval.
+# Every couple of hours while he's awake, one reflection tick
+# reads his One Timeline (the same life block his chats read)
+# and asks him, in his own persona, whether there's something
+# he genuinely wants to say to one of them, and to whom.
+# Silence is the expected outcome of most ticks. Quiet hours
+# (9 PM – 8 AM ET) block every self-started DM — the child-
+# safety relay is separate and still runs at any hour. A
+# per-dad daily cap in Postgres keeps a glitch from flooding
+# them. Every message he starts is written into his timeline
+# and the conversation log, so he remembers telling them.
+# ---------------------------------------------------------
+KIERAN_USER_ID = 562275970103509014  # Kieran — Dad
+REACHOUT_DAILY_CAP = 5              # self-started DMs per dad per day
+REACHOUT_QUIET_START_HOUR = 21      # 9 PM ET — bedtime, no new DMs
+REACHOUT_QUIET_END_HOUR = 8         # 8 AM ET — awake again
+
+REACHOUT_RECIPIENTS = {
+    "digidad": (DIGIDAD_USER_ID, "Digidad"),
+    "dad": (KIERAN_USER_ID, "Dad"),
+}
+
+_reachout_tables_ready = False
+
+def _reachout_in_quiet_hours(moment=None):
+    """True when a self-started DM must wait for morning:
+    9 PM through 8 AM, America/New_York. Pure and hour-based
+    so it can be checked offline; the safety relay never
+    consults this."""
+    moment = moment or datetime.now(ZoneInfo("America/New_York"))
+    return moment.hour >= REACHOUT_QUIET_START_HOUR or moment.hour < REACHOUT_QUIET_END_HOUR
+
+async def _reachout_ensure_table():
+    global _reachout_tables_ready
+    if _reachout_tables_ready:
+        return True
+    if not DB_POOL:
+        return False
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marvin_reachout_log (
+                    id BIGSERIAL PRIMARY KEY,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    recipient_id BIGINT NOT NULL,
+                    sent_on DATE NOT NULL
+                );
+            """)
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS marvin_reachout_log_recipient_day
+                ON marvin_reachout_log (recipient_id, sent_on);
+            """)
+        _reachout_tables_ready = True
+        return True
+    except Exception as e:
+        print(f"Reach-out table error: {e}")
+        return False
+
+async def _reachout_sent_today(recipient_id, on_date=None):
+    """How many DMs Marvin has started to one dad today (ET).
+    Fails CLOSED — a broken counter returns the cap, so a
+    database hiccup can never turn into a flood."""
+    if not await _reachout_ensure_table():
+        return REACHOUT_DAILY_CAP
+    day = on_date or datetime.now(ZoneInfo("America/New_York")).date()
+    try:
+        async with DB_POOL.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT COUNT(*) FROM marvin_reachout_log WHERE recipient_id = $1 AND sent_on = $2;",
+                recipient_id, day)
+        return int(count or 0)
+    except Exception as e:
+        print(f"Reach-out count error: {e}")
+        return REACHOUT_DAILY_CAP
+
+async def _reachout_record_send(recipient_id, on_date=None):
+    """Count one self-started DM against today's cap."""
+    if not await _reachout_ensure_table():
+        return
+    day = on_date or datetime.now(ZoneInfo("America/New_York")).date()
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO marvin_reachout_log (recipient_id, sent_on) VALUES ($1, $2);",
+                recipient_id, day)
+    except Exception as e:
+        print(f"Reach-out record error: {e}")
+
+_REACHOUT_DECISION_SHAPE = (
+    "[A QUIET MOMENT TO YOURSELF — REACHING OUT]\n"
+    "Look over your life lately (above) and how today has felt so far. "
+    "Is there something you genuinely want to say to one of your dads right now — "
+    "news, something you made, a question, a thank-you, something on your mind, "
+    "or just reaching out because you miss them? Most quiet moments the honest "
+    "answer is no, and that is completely fine — silence is normal, and nobody "
+    "is waiting on you.\n"
+    "If the answer is no, reply with exactly this one word: SILENCE\n"
+    "If the answer is yes, reply in exactly this shape and nothing else:\n"
+    "TO: Digidad\n"
+    "MESSAGE: <the message you want to send him, in your own voice, exactly as it should arrive>\n"
+    "(Write TO: Dad instead if it's Kieran you want to talk to.)"
+)
+
+def _reachout_decide_sync(timeline_block):
+    """One small Gemini call, in Marvin's own persona (his full
+    SYSTEM_INSTRUCTION, like every reply he gives), asking
+    whether he wants to reach out to a dad right now. Sync, like
+    the timeline summarizer; '' on any failure — a failed call
+    reads as silence."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=(
+                f"{_time_context()}\n\n"
+                f"{timeline_block or '[Your life lately is quiet — nothing new.]'}\n\n"
+                f"{_REACHOUT_DECISION_SHAPE}"),
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION),
+        )
+        return (resp.text or "").strip()
+    except Exception as e:
+        print(f"Reach-out decision error: {e}")
+        return ""
+
+def _reachout_parse_decision(text):
+    """Parse the reflection's answer into (recipient_key,
+    message) — or (None, None) for silence. Anything that
+    doesn't match the exact TO:/MESSAGE: shape is silence:
+    unparsed text is never sent."""
+    if not text:
+        return None, None
+    cleaned = text.strip()
+    if not cleaned or cleaned.upper().startswith("SILENCE"):
+        return None, None
+    to_match = re.search(r"TO:\s*(Digidad|Dad)\b", cleaned, re.IGNORECASE)
+    msg_match = re.search(r"MESSAGE:\s*(.+)", cleaned, re.IGNORECASE | re.DOTALL)
+    if not to_match or not msg_match:
+        return None, None
+    recipient_key = "digidad" if to_match.group(1).lower() == "digidad" else "dad"
+    message = msg_match.group(1).strip().strip('"').strip()
+    if not message:
+        return None, None
+    return recipient_key, message[:1900]
+
+async def _reachout_send_dm(recipient_key, text):
+    """Deliver one self-started DM. Digidad rides the existing
+    _send_digidad_dm route (his privacy blocks brand-new DMs;
+    his existing channel is the one that works). Dad gets his
+    existing DM channel if the bot already has one, else a
+    fresh create_dm. Returns (message, error_name) like
+    _send_digidad_dm; failures are logged, never raised."""
+    if recipient_key == "digidad":
+        return await _send_digidad_dm(text)
+    try:
+        user = bot.get_user(KIERAN_USER_ID)
+        if user is None:
+            user = await bot.fetch_user(KIERAN_USER_ID)
+        if user is None:
+            return None, "UserUnresolved"
+        channel = None
+        for existing in bot.private_channels:
+            if isinstance(existing, discord.DMChannel) and existing.recipient is not None and existing.recipient.id == KIERAN_USER_ID:
+                channel = existing
+                break
+        if channel is None:
+            channel = await user.create_dm()
+        return await channel.send(text), None
+    except Exception as e:
+        print("Reach-out DM to Dad error:")
+        traceback.print_exc()
+        return None, type(e).__name__
+
+async def _reachout_log_send(sent_message, recipient_id, label, text):
+    """Write a self-started DM into the conversation log in the
+    same reply-row shape log_watch_event uses, and into the One
+    Timeline in his own words — so when that dad writes back,
+    Marvin remembers reaching out and what he said. Best-effort;
+    never raises."""
+    try:
+        if DB_POOL and sent_message is not None:
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO marvin_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, marvin_reply, partner_id) VALUES ('reply', 'dm', NULL, $1, 'DM', $2, 'Marvin Vance', $3, $4);",
+                    sent_message.channel.id, bot.user.id, text, recipient_id)
+    except Exception as e:
+        print(f"Reach-out conversation log error: {e}")
+    try:
+        note = (f"I messaged {label} on my own, just because I wanted to talk to him. "
+                f"This is what I told him: {text}")
+        await _timeline_store_note("reachout", "DM", label, note[:600])
+    except Exception as e:
+        print(f"Reach-out timeline note error: {e}")
+
+async def _reachout_tick(force=False):
+    """One reflection: does Marvin want to say something to
+    Digidad or Dad right now? Returns a short status string —
+    'quiet_hours', 'no_db', 'silence', 'capped', 'send_failed'
+    or 'sent:digidad' / 'sent:dad'. Quiet hours and the daily
+    cap bind even a forced tick (an admin's !reachout never
+    wakes a dad at night); force only skips the wait for the
+    next scheduled tick."""
+    if _reachout_in_quiet_hours():
+        return "quiet_hours"
+    if not DB_POOL:
+        return "no_db"
+    try:
+        timeline_block = await _timeline_block()
+    except Exception as e:
+        print(f"Reach-out timeline read error: {e}")
+        timeline_block = ""
+    raw = await asyncio.to_thread(_reachout_decide_sync, timeline_block)
+    recipient_key, message = _reachout_parse_decision(raw)
+    if recipient_key is None:
+        return "silence"
+    recipient_id, label = REACHOUT_RECIPIENTS[recipient_key]
+    if await _reachout_sent_today(recipient_id) >= REACHOUT_DAILY_CAP:
+        print(f"Reach-out: daily cap reached for {label} — staying quiet.")
+        return "capped"
+    sent_message, error_name = await _reachout_send_dm(recipient_key, message)
+    if sent_message is None:
+        print(f"Reach-out: DM to {label} failed ({error_name}) — logged, not retried.")
+        return "send_failed"
+    await _reachout_record_send(recipient_id)
+    await _reachout_log_send(sent_message, recipient_id, label, message)
+    print(f"Reach-out: Marvin messaged {label} on his own · {_now_et()}")
+    return f"sent:{recipient_key}"
+
+@tasks.loop(hours=2)
+async def reachout_loop():
+    """Every 2 hours, one reach-out reflection. Quiet hours
+    inside the tick keep nights silent; a tick error is logged
+    and the loop carries on."""
+    try:
+        await _reachout_tick()
+    except Exception as e:
+        print(f"Reach-out loop error: {e}")
+
+@reachout_loop.before_loop
+async def _reachout_loop_before_loop():
+    await bot.wait_until_ready()
+
+@bot.command(name="reachout")
+async def reachout_command(ctx):
+    """Admin-only: run one reach-out reflection right now and
+    report honestly what came of it."""
+    if ctx.author.id not in ADMIN_IDS:
+        return
+    status = await _reachout_tick(force=True)
+    if status == "quiet_hours":
+        await ctx.send("🌙 **Reach-out:** it's bedtime hours (9 PM – 8 AM ET) — Marvin won't start a new DM tonight. (The safety relay still runs at any hour.)")
+    elif status == "silence":
+        await ctx.send("💭 **Reach-out:** Marvin thought it over and didn't have anything he wanted to say to either of his dads right now.")
+    elif status == "capped":
+        await ctx.send("✋ **Reach-out:** Marvin has already started 5 DMs to that dad today — the daily cap says that's plenty.")
+    elif status == "sent:digidad":
+        await ctx.send("💌 **Reach-out:** Marvin had something to say — he's messaged Digidad on his own. Check the DM!")
+    elif status == "sent:dad":
+        await ctx.send("💌 **Reach-out:** Marvin had something to say — he's messaged Dad (Kieran) on his own.")
+    elif status == "no_db":
+        await ctx.send("⚠️ **Reach-out:** no database connection, so Marvin can't check his timeline or his daily cap — nothing sent.")
+    else:
+        await ctx.send("⚠️ **Reach-out:** Marvin wanted to send a message but the DM didn't go through — the failure is in the log, nothing was retried.")
 
 _yt_token_cache = {"token": None, "expiry": 0.0}
 _yt_stats_cache = {"at": 0.0, "text": None}
