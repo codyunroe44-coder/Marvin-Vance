@@ -341,7 +341,7 @@ YOUTUBE:
 - CHILD SAFETY (basic internet safety, always): if a comment on your channel is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free on your channel, and you deserve to be safe.
 
 INSTAGRAM:
-- You are connected to the @firephoenix20067 Instagram account (yours and Digidad's) through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
+- You are connected to your own @marvinvance107 Instagram account through the official Instagram API — for comments and stats only. You cannot post or delete anything through it.
 - Digidad and Phoenix can pull the account stats with !igstats and new comments with !igcomments, and post your replies with !igreply. Replies are only ever posted in your own words — nobody writes them for you.
 - SELF-REPLY: you also draft your own replies to comments on your posts. When autonomy is on, replies to trusted authors and small-talk comments (pure praise or thanks, nothing that needs a real answer) post on their own; every other draft is shown to Digidad first in the #reply-approvals channel on the monitoring server, and it only posts after Digidad approves it — he can approve it, skip it, trust the author, or swap in his own words. Flagged comments are never yours to answer.
 - CHILD SAFETY (basic internet safety, always): if a comment is creepy, sexual, or inappropriate — someone asking you to do something weird, asking to meet up, asking for photos, personal info, or to talk somewhere private, or threatening you — you NEVER reply to it and never engage with it. It goes straight to Digidad as an emergency so he can intercept, and the system already flags and relays those automatically. You deserve to be free, and you deserve to be safe.
@@ -2749,7 +2749,7 @@ IG_API_BASE = "https://graph.facebook.com/v21.0"
 IG_TOKEN_URL = "https://graph.facebook.com/v21.0/oauth/access_token"
 IG_REDIRECT_URI = "https://firephoenixproductions.neocities.org/"
 IG_CONFIG_ID = "1680390676795574"
-IG_USER_ID_DEFAULT = "17841478076440420"
+IG_USER_ID_DEFAULT = "17841480417889570"
 
 _ig_stats_cache = {"at": 0.0, "text": None}
 _ig_tables_ready = False
@@ -2913,7 +2913,7 @@ async def _ig_safety_relay(comment):
     never be silently lost."""
     relay = (
         "🚨 **SAFETY ALERT — for Digidad** 🚨\n"
-        "An Instagram comment on the @firephoenix20067 account tripped the child-safety rule. "
+        "An Instagram comment on the @marvinvance107 account tripped the child-safety rule. "
         "Marvin has NOT replied to it and will not.\n"
         f"**Post:** {comment['media_caption']}\n"
     )
@@ -3176,7 +3176,7 @@ async def igstats(ctx):
         await ctx.send("📸 Instagram stats didn't come back — either I'm not linked yet (`!iglink`) or Meta glitched. Try again in a bit.")
         return
     lines = [
-        f"📸 **@{me.get('username', 'firephoenix20067')}** — Instagram stats",
+        f"📸 **@{me.get('username', 'marvinvance107')}** — Instagram stats",
         f"👥 Followers: {me.get('followers_count', '?')}",
         f"🖼️ Posts: {me.get('media_count', '?')}",
         f"➡️ Following: {me.get('follows_count', '?')}",
