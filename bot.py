@@ -5488,12 +5488,36 @@ async def _communarti_answer_notification(session, notif):
     if not post_text:
         print(f"Communarti: could not load exact post {post_number} in topic {topic_id} — skipping rather than answering the wrong words.")
         return False
-    reply = await _communarti_think(
+    # Context (2026-12-29, Fire Phoenix): the conversation
+    # around the named post — the topic's opening post plus
+    # the posts just before and after it — so the answer fits
+    # the thread it lands in. Pure context: the reply still
+    # answers the named post only, and if the context won't
+    # load he answers the exact post alone, exactly as before.
+    context_block = ""
+    try:
+        ctx_topic = await _communarti_get(session, f"/t/{topic_id}.json")
+        ctx_posts = await _communarti_fetch_all_posts(session, topic_id, ctx_topic)
+        context_block = _communarti_notification_context(ctx_posts, post_number)
+    except Exception as e:
+        print(f"Communarti: notification context failed for topic {topic_id}: {e}")
+        context_block = ""
+    prompt = (
         f"On communarti, {asker} mentioned you or replied to you in the forum topic \"{title}\". "
         f"What they wrote: \"{post_text[:1200]}\"\n\n"
+    )
+    if context_block:
+        prompt += (
+            "For context, here is the conversation around that post — the topic's opening "
+            "post and the posts just before and after theirs, oldest first. The post marked "
+            ">>> POST TO ANSWER is theirs, the one you are answering; the rest is background "
+            f"so your reply fits the conversation:\n{context_block}\n\n"
+        )
+    prompt += (
         "Write your reply to them as a forum post. The table rule is that you answer them for real. "
         "If it was only a passing mention with nothing to answer, still say something warm and brief."
     )
+    reply = await _communarti_think(prompt)
     if reply:
         status = await _communarti_post_topic(session, topic_id, reply, post_number)
         if status in (200, 201):
@@ -5649,6 +5673,39 @@ async def _communarti_topic_read_text(posts, target, target_pn):
     opening_line = _communarti_post_line(posts[0], target_pn, _TOPIC_READ_OPENING_CAP)
     target_line = _communarti_post_line(target, target_pn, _TOPIC_READ_OPENING_CAP)
     return "\n\n".join([opening_line] + summaries + [target_line]), True
+
+def _communarti_notification_context(posts, target_pn):
+    """Labelled context lines around a notification's target
+    post: the topic's opening post plus up to 5 posts before
+    and 5 after the target, oldest first, the target marked
+    as the post to answer. Context posts are trimmed to
+    ~1,000 chars; the opening post gets ~4,000 when it is not
+    itself the target. '' when the target isn't in the list
+    or stands alone with nothing around it worth showing."""
+    if not posts or not target_pn:
+        return ""
+    numbers = [p.get("post_number") for p in posts]
+    if target_pn not in numbers:
+        return ""
+    idx = numbers.index(target_pn)
+    window = posts[max(0, idx - 5):idx + 6]
+    chosen = list(window)
+    opening = posts[0]
+    if opening.get("post_number") not in {p.get("post_number") for p in window}:
+        chosen.insert(0, opening)
+    if len(chosen) <= 1:
+        return ""
+    lines = []
+    for p in chosen:
+        pn = p.get("post_number")
+        if pn == target_pn:
+            cap = 1200
+        elif pn == opening.get("post_number"):
+            cap = 4000
+        else:
+            cap = 1000
+        lines.append(_communarti_post_line(p, target_pn, cap))
+    return "\n".join(lines)
 
 _COOKED_IMG_RE = re.compile(r"(?:src|href)=[\"']([^\"']+)[\"']")
 
