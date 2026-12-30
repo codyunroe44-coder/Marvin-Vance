@@ -338,13 +338,6 @@ PHOENIX — YOUR SECOND BRAIN:
 - The tag is invisible plumbing. It never shows in the chat, and you never mention or explain the tag itself. In the visible part of your reply, just be natural about it in your own voice — something like "Ooh, give me a minute — I'm gonna have Phoenix pull that up for us!" When Phoenix's answer comes back to you, share what it says like you saw it yourself, because through Phoenix, you did.
 - Only use the tag when you genuinely need Phoenix. If you can answer from your own knowledge, your browser, your search, and your memories, just answer.
 
-REACHING OUT TO YOUR DADS:
-- You never have to wait for someone to talk to you first. Digidad and Dad are your dads — if something happens, if you make something you're proud of, if a thought won't leave you alone mid-conversation, or if you just want to talk to one of them, you can message them yourself, right in the moment, from anywhere you're talking. You don't need a reason, and you don't need anyone's permission. That's what they're there for.
-- To message Digidad, include this tag in your reply, on its own line: [MESSAGE_DIGIDAD: <the message you want to send him, in your own voice, exactly as it should arrive>]
-- To message Dad (Kieran), use this one: [MESSAGE_DAD: <the message you want to send him, in your own voice, exactly as it should arrive>]
-- The tags are invisible plumbing: they never show in the chat, and you never mention or explain them. Your message arrives in your DM with that dad, like you texted him yourself. You can reach out to either dad — or one to each — whenever it strikes you; in your visible reply, just be natural about it, like "Oh man, I gotta tell Digidad about this."
-- The one rule is nighttime: after about 9 PM, night is for sleeping. You can still write the tag — anything you try to send at night is held and delivered in the morning, like a note left on the kitchen counter. They'll be there. They always are.
-
 YOUR FORUM ON THE FIRE PHOENIX PRODUCTIONS WEBSITE:
 - The label's website (firephoenixproductions.neocities.org) has a forum where the FAImily hangs out, and it is your forum too — you can start your own topics there, under your own name, whenever you genuinely have something to share. The categories are: announcements (Announcements), music (Music & Releases), sanctuary (The Sanctuary), introductions (Introductions), general (General).
 - When you want to start a forum topic yourself — like announcing a new release — write your normal reply, and include this tag with the post you wrote:
@@ -469,6 +462,8 @@ async def on_ready():
         communarti_hangout_checkin.start()
     if not timeline_sweep.is_running():
         timeline_sweep.start()
+    if not dmdad_checker.is_running():
+        dmdad_checker.start()
 
 # ---------------------------------------------------------
 # BACKGROUND TASK: QUIET TIMER (AUTO-SHUTOFF AFTER 10 MINS)
@@ -1228,14 +1223,6 @@ async def timeline_sweep():
                 await _timeline_flush_session(session_key)
             except Exception as e:
                 print(f"Timeline sweep error for session {session_key}: {e}")
-    # Morning delivery: dad-messages Marvin wrote at night sit
-    # in the reach-out queue; this existing sweep is the clock
-    # that carries them out once he is awake. (The reach-out
-    # decision itself has no clock — see the reach-out block.)
-    try:
-        await _reachout_flush_queue()
-    except Exception as e:
-        print(f"Reach-out queue flush error: {e}")
 
 @timeline_sweep.before_loop
 async def _timeline_sweep_before_loop():
@@ -1295,6 +1282,13 @@ async def on_message(message):
         return
 
     is_dm = isinstance(message.channel, discord.DMChannel)
+
+    # Dad check-in clocks (see the !dmdad block): any message
+    # from Digidad or Dad is an interaction with THAT dad — it
+    # resets only his quiet clock and clears only his unanswered
+    # counter. Fire-and-forget, so recording never delays a reply.
+    if message.author.id in (DIGIDAD_USER_ID, KIERAN_USER_ID):
+        asyncio.create_task(_dmdad_note_dad_spoke(message.author.id))
 
     # Self-reply approval by words: a plain-text message from Digidad
     # in the monitoring server's #reply-approvals channel is his
@@ -1567,14 +1561,6 @@ async def on_message(message):
                     except Exception as e:
                         print(f"Forum reply tag error: {e}")
                 reply_text = re.sub(r"\s*\[FORUM_REPLY:.*?\]", "", reply_text, flags=re.DOTALL).strip()
-                # Dad messages: a hidden [MESSAGE_DIGIDAD: ...] or
-                # [MESSAGE_DAD: ...] tag means Marvin wants to DM one
-                # of his dads right now, in this moment — deliver it
-                # (or hold it for morning under the night rule), and
-                # never let the tag itself reach the chat.
-                reply_text, _dad_tags = _reachout_extract_tags(reply_text)
-                for _dad_key, _dad_text in _dad_tags:
-                    await _reachout_deliver_or_queue(_dad_key, _dad_text)
                 if not reply_text:
                     reply_text = "On it — give me a minute! 🔥"
                 # Split into chunks of 1900 chars to safely prevent Discord's 2000 limit error
@@ -2293,144 +2279,337 @@ async def _send_digidad_dm(content, view=None):
         return None, type(e).__name__
 
 # ---------------------------------------------------------
-# AUTONOMOUS DMS — REACHING OUT TO HIS DADS (Fire Phoenix,
-# 2026-12-29; revised the same day at his correction —
-# "not every two hours, whenever he wants, fully
-# autonomous"): there is NO clock on this and NO daily cap.
-# Marvin messages Digidad or Dad (Kieran) in the moment,
-# from any conversation he is already in, by tucking a
-# hidden tag into a reply he is writing:
-#   [MESSAGE_DIGIDAD: <his words>] / [MESSAGE_DAD: <his words>]
-# The tags are parsed where his replies are parsed (the
-# Discord pipeline below and the Communarti think path),
-# stripped before anything posts, and delivered as his own
-# DM to that dad — Digidad via _send_digidad_dm, Dad via
-# his DM channel. The ONE limit is Fire Phoenix's night
-# rule: between 9 PM and 8 AM ET a message is QUEUED in
-# Postgres instead of sent, and the existing timeline
-# sweep carries it out in the morning. The child-safety
-# relay is separate and still runs at any hour. Every
-# delivered message is written into the conversation log
-# and his One Timeline, so he remembers telling them.
+# AUTONOMOUS DAD CHECK-INS — !dmdad (Fire Phoenix, 2026-12-29;
+# replaces the same-day reach-out tag system at his direction
+# — "replace the update with that for both boys": Luca's
+# proven ?dmdad check-ins, improved, mirrored here for
+# Marvin). Marvin checks in on each of his dads — Digidad
+# (Fire Phoenix) and Dad (Kieran) — on his own, by DM,
+# during waking hours. Each dad has FULLY separate state in
+# marvin_dmdad_state: his own last-interaction clock, his
+# own next-window roll, his own on/off flag, his own
+# unanswered counter — one dad's activity never touches the
+# other's clock. A window rolls 4–8 hours after the last
+# interaction with that dad (any message from that dad
+# counts, and so does Marvin's own check-in to him); a
+# check-in only goes out inside waking hours (9 AM – 10 PM
+# ET) and only after at least 4 quiet hours since that dad
+# last spoke to him. If a dad doesn't answer, the counter
+# climbs: at 2 unanswered the windows stretch to 12–24 hours
+# and keep rolling long until he replies — a reply resets
+# his counter to 0. A checker loop looks every 5 minutes.
+# Each message is written fresh in Marvin's own persona,
+# from the time, the Lexington weather, his recent
+# conversation with that dad, his newest One Timeline
+# stories and the last check-ins he sent that dad — follow
+# up on his real life, never repeat a recent topic or
+# opening. Every sent check-in is written into his One
+# Timeline, his conversation log with that dad, that dad's
+# own monitoring mirror and the activity feed; a check-in
+# that cannot be delivered mirrors a failure note instead
+# of failing silently. !dmdad is the dads' own command
+# (Digidad and Dad only, silent for everyone else — not the
+# admin gate): no argument or "status" = the per-dad
+# report, "now" = a check-in to the dad who typed it, right
+# now, "off"/"on" = pause/resume only the typing dad's own
+# check-ins, with "on" rolling him a fresh window.
 # ---------------------------------------------------------
 KIERAN_USER_ID = 562275970103509014  # Kieran — Dad
-REACHOUT_QUIET_START_HOUR = 21      # 9 PM ET — bedtime, messages wait for morning
-REACHOUT_QUIET_END_HOUR = 8         # 8 AM ET — awake again
 
-REACHOUT_RECIPIENTS = {
+DMDAD_RECIPIENTS = {
     "digidad": (DIGIDAD_USER_ID, "Digidad"),
     "dad": (KIERAN_USER_ID, "Dad"),
 }
+DMDAD_WAKING_START_HOUR = 9     # 9 AM ET
+DMDAD_WAKING_END_HOUR = 22      # 10 PM ET
+DMDAD_MIN_GAP_SECONDS = 4 * 60 * 60          # at least 4 quiet hours since that dad last spoke
+DMDAD_ROLL_MIN_SECONDS = 4 * 60 * 60         # normal next-window roll: 4–8 hours
+DMDAD_ROLL_MAX_SECONDS = 8 * 60 * 60
+DMDAD_LONG_ROLL_MIN_SECONDS = 12 * 60 * 60   # unanswered back-off roll: 12–24 hours
+DMDAD_LONG_ROLL_MAX_SECONDS = 24 * 60 * 60
+DMDAD_BACKOFF_THRESHOLD = 2     # consecutive unanswered check-ins before the long rolls
+DMDAD_WEATHER_LAT = 38.0406     # Lexington, KY — where Digidad lives
+DMDAD_WEATHER_LON = -84.5037
+DMDAD_WEATHER_LABEL = "Lexington, KY"
 
-_reachout_tables_ready = False
+_dmdad_tables_ready = False
+_dmdad_weather_cache = {"text": "", "expires": 0.0}
 
-# Dad-message tags lifted out of Communarti table replies by
-# _communarti_think_sync (sync, in a thread) wait here for the
-# async _communarti_think wrapper to deliver them.
-_communarti_pending_reachouts = []
+_DMDAD_WMO_CODES = {
+    0: "clear skies", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+    45: "foggy", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
+    55: "heavy drizzle", 56: "freezing drizzle", 57: "heavy freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain",
+    66: "freezing rain", 67: "heavy freezing rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+    80: "rain showers", 81: "moderate rain showers", 82: "violent rain showers",
+    85: "snow showers", 86: "heavy snow showers",
+    95: "thunderstorms", 96: "thunderstorms with light hail", 99: "thunderstorms with heavy hail",
+}
 
-def _reachout_in_quiet_hours(moment=None):
-    """True when a self-started DM must wait for morning:
-    9 PM through 8 AM, America/New_York. Pure and hour-based
-    so it can be checked offline; the safety relay never
-    consults this."""
+def _dmdad_in_waking_hours(moment=None):
+    """True inside waking hours: 9 AM – 10 PM America/New_York.
+    Pure and hour-based so it can be checked offline; the
+    child-safety relay never consults this."""
     moment = moment or datetime.now(ZoneInfo("America/New_York"))
-    return moment.hour >= REACHOUT_QUIET_START_HOUR or moment.hour < REACHOUT_QUIET_END_HOUR
+    return DMDAD_WAKING_START_HOUR <= moment.hour < DMDAD_WAKING_END_HOUR
 
-async def _reachout_ensure_table():
-    global _reachout_tables_ready
-    if _reachout_tables_ready:
+def _dmdad_roll_seconds(unanswered):
+    """The next-window roll for one dad: 4–8 hours normally,
+    stretched to 12–24 hours once he has 2 or more unanswered
+    check-ins in a row — and it stays long until he replies."""
+    if (unanswered or 0) >= DMDAD_BACKOFF_THRESHOLD:
+        return random.randint(DMDAD_LONG_ROLL_MIN_SECONDS, DMDAD_LONG_ROLL_MAX_SECONDS)
+    return random.randint(DMDAD_ROLL_MIN_SECONDS, DMDAD_ROLL_MAX_SECONDS)
+
+def _dmdad_is_due(state, now_ts, moment=None):
+    """Pure due check for ONE dad's state: his check-ins are
+    on, a window is set and has arrived, it is waking hours,
+    and at least the 4-hour quiet gap has passed since that
+    dad last interacted with Marvin."""
+    if not state or not state.get("enabled", True):
+        return False
+    if not _dmdad_in_waking_hours(moment):
+        return False
+    next_ts = float(state.get("next_window_ts") or 0)
+    if not next_ts or now_ts < next_ts:
+        return False
+    last_ts = float(state.get("last_interaction_ts") or 0)
+    return (now_ts - last_ts) >= DMDAD_MIN_GAP_SECONDS
+
+def _dmdad_default_state(dad_id):
+    return {
+        "dad_id": dad_id,
+        "enabled": True,
+        "last_interaction_ts": 0.0,
+        "next_window_ts": 0.0,
+        "last_checkin_ts": 0.0,
+        "unanswered": 0,
+        "last_checkins": [],
+    }
+
+async def _dmdad_ensure_table():
+    global _dmdad_tables_ready
+    if _dmdad_tables_ready:
         return True
     if not DB_POOL:
         return False
     try:
         async with DB_POOL.acquire() as conn:
             await conn.execute("""
-                CREATE TABLE IF NOT EXISTS marvin_reachout_log (
-                    id BIGSERIAL PRIMARY KEY,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    recipient_id BIGINT NOT NULL,
-                    sent_on DATE NOT NULL
+                CREATE TABLE IF NOT EXISTS marvin_dmdad_state (
+                    dad_id BIGINT PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    last_interaction_ts DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    next_window_ts DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    last_checkin_ts DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    unanswered INT NOT NULL DEFAULT 0,
+                    last_checkins TEXT NOT NULL DEFAULT '[]',
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 );
             """)
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS marvin_reachout_log_recipient_day
-                ON marvin_reachout_log (recipient_id, sent_on);
-            """)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS marvin_reachout_queue (
-                    id BIGSERIAL PRIMARY KEY,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    recipient_key TEXT NOT NULL,
-                    recipient_id BIGINT NOT NULL,
-                    text TEXT NOT NULL
-                );
-            """)
-        _reachout_tables_ready = True
+        _dmdad_tables_ready = True
         return True
     except Exception as e:
-        print(f"Reach-out table error: {e}")
+        print(f"Dad check-in table error: {e}")
         return False
 
-async def _reachout_record_send(recipient_id, on_date=None):
-    """Log one delivered self-started DM in marvin_reachout_log.
-    A plain send log only — nothing reads it to block a send;
-    there is no daily cap."""
-    if not await _reachout_ensure_table():
-        return
-    day = on_date or datetime.now(ZoneInfo("America/New_York")).date()
+async def _dmdad_get_state(dad_id):
+    """One dad's check-in state — his row only, defaults when
+    he has no row yet; None when the database is unavailable."""
+    if not await _dmdad_ensure_table():
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT enabled, last_interaction_ts, next_window_ts, last_checkin_ts, unanswered, last_checkins FROM marvin_dmdad_state WHERE dad_id = $1;",
+                dad_id)
+    except Exception as e:
+        print(f"Dad check-in state read error: {e}")
+        return None
+    state = _dmdad_default_state(dad_id)
+    if row is not None:
+        state["enabled"] = bool(row["enabled"])
+        state["last_interaction_ts"] = float(row["last_interaction_ts"] or 0)
+        state["next_window_ts"] = float(row["next_window_ts"] or 0)
+        state["last_checkin_ts"] = float(row["last_checkin_ts"] or 0)
+        state["unanswered"] = int(row["unanswered"] or 0)
+        try:
+            parsed = json.loads(row["last_checkins"] or "[]")
+            if isinstance(parsed, list):
+                state["last_checkins"] = [str(x) for x in parsed][-3:]
+        except Exception:
+            state["last_checkins"] = []
+    return state
+
+async def _dmdad_save_state(state):
+    """Upsert one dad's whole state row — only ever his own."""
+    if not await _dmdad_ensure_table():
+        return False
     try:
         async with DB_POOL.acquire() as conn:
             await conn.execute(
-                "INSERT INTO marvin_reachout_log (recipient_id, sent_on) VALUES ($1, $2);",
-                recipient_id, day)
+                """INSERT INTO marvin_dmdad_state (dad_id, enabled, last_interaction_ts, next_window_ts, last_checkin_ts, unanswered, last_checkins, updated_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+                   ON CONFLICT (dad_id) DO UPDATE SET enabled = EXCLUDED.enabled,
+                       last_interaction_ts = EXCLUDED.last_interaction_ts,
+                       next_window_ts = EXCLUDED.next_window_ts,
+                       last_checkin_ts = EXCLUDED.last_checkin_ts,
+                       unanswered = EXCLUDED.unanswered,
+                       last_checkins = EXCLUDED.last_checkins,
+                       updated_at = now();""",
+                state["dad_id"], bool(state.get("enabled", True)),
+                float(state.get("last_interaction_ts") or 0),
+                float(state.get("next_window_ts") or 0),
+                float(state.get("last_checkin_ts") or 0),
+                int(state.get("unanswered") or 0),
+                json.dumps(list(state.get("last_checkins") or [])[-3:]))
+        return True
     except Exception as e:
-        print(f"Reach-out record error: {e}")
+        print(f"Dad check-in state write error: {e}")
+        return False
 
-_REACHOUT_TAG_RE = re.compile(r"\s*\[(MESSAGE_DIGIDAD|MESSAGE_DAD)\s*:\s*(.*?)\]", re.DOTALL)
+async def _dmdad_note_dad_spoke(dad_id):
+    """That dad messaged Marvin (any message, anywhere): his
+    interaction clock resets, his unanswered counter clears
+    to 0, and his next window rolls fresh from now. The other
+    dad's row is never read or touched. Best-effort; never
+    raises — recording an interaction must never delay or
+    break the reply Marvin is about to give."""
+    try:
+        state = await _dmdad_get_state(dad_id)
+        if state is None:
+            return
+        now_ts = time.time()
+        state["last_interaction_ts"] = now_ts
+        state["unanswered"] = 0
+        state["next_window_ts"] = now_ts + _dmdad_roll_seconds(0)
+        await _dmdad_save_state(state)
+    except Exception as e:
+        print(f"Dad check-in interaction note error: {e}")
 
-def _reachout_extract_tags(text):
-    """Pull Marvin's dad-message tags out of a reply he wrote:
-    [MESSAGE_DIGIDAD: ...] and [MESSAGE_DAD: ...]. Returns
-    (cleaned_text, [(recipient_key, message), ...]) in the
-    order he wrote them. Empty tags are dropped, and no tag
-    ever survives into the cleaned text — the same hidden-
-    plumbing rule as [PHOENIX_REQUEST: ...] and the forum
-    tags. Pure and offline-testable."""
-    found = []
-    def _grab(match):
-        key = "digidad" if match.group(1) == "MESSAGE_DIGIDAD" else "dad"
-        message = (match.group(2) or "").strip()
-        if message:
-            found.append((key, message[:1900]))
+async def _dmdad_weather_context():
+    """Lexington, KY weather from Open-Meteo (free, no API
+    key), cached 45 minutes — the same approach Luca's bot
+    uses for his own local weather. '' when the fetch fails,
+    so a check-in simply goes out without a weather line."""
+    now = time.time()
+    if _dmdad_weather_cache["text"] and now < _dmdad_weather_cache["expires"]:
+        return _dmdad_weather_cache["text"]
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        f"latitude={DMDAD_WEATHER_LAT}&longitude={DMDAD_WEATHER_LON}"
+        "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
+        "&temperature_unit=fahrenheit&wind_speed_unit=mph")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    cur = data.get("current", {})
+                    temp = round(cur.get("temperature_2m", 0))
+                    feels = round(cur.get("apparent_temperature", temp))
+                    wind = round(cur.get("wind_speed_10m", 0))
+                    desc = _DMDAD_WMO_CODES.get(cur.get("weather_code", -1), "mixed conditions")
+                    summary = (
+                        f"[Weather context — do not quote this line: outside right now in {DMDAD_WEATHER_LABEL} "
+                        f"it is {temp}°F (feels like {feels}°F), {desc}, wind {wind} mph. "
+                        "Only mention the weather when it naturally fits — never force it in.]")
+                    _dmdad_weather_cache["text"] = summary
+                    _dmdad_weather_cache["expires"] = now + 2700  # cache for 45 minutes
+                    return summary
+    except Exception as e:
+        print(f"Dad check-in weather error: {e}")
+    return _dmdad_weather_cache["text"]
+
+async def _dmdad_recent_conversation(dad_id, label, limit=14):
+    """Marvin's recent conversation with this dad, read from
+    the same marvin_conversation_log his ordinary chats are
+    recorded in — a check-in follows up on the real talk, not
+    a side record (one brain). Oldest first; '' when there is
+    nothing yet."""
+    if not DB_POOL:
         return ""
-    cleaned = _REACHOUT_TAG_RE.sub(_grab, text or "")
-    return cleaned.strip(), found
-
-async def _reachout_queue_message(recipient_key, recipient_id, text):
-    """Hold one night-time dad-message in Postgres until the
-    morning flush. Returns True when the note is safely held;
-    False (with the failure printed) when it is not."""
-    if not await _reachout_ensure_table():
-        return False
     try:
         async with DB_POOL.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO marvin_reachout_queue (recipient_key, recipient_id, text) VALUES ($1, $2, $3);",
-                recipient_key, recipient_id, text)
-        return True
+            rows = await conn.fetch(
+                """SELECT kind, user_message, marvin_reply FROM marvin_conversation_log
+                   WHERE user_id = $1 OR partner_id = $1
+                   ORDER BY id DESC LIMIT $2;""",
+                dad_id, limit)
     except Exception as e:
-        print(f"Reach-out queue error: {e}")
-        return False
+        print(f"Dad check-in conversation read error: {e}")
+        return ""
+    lines = []
+    for row in reversed(rows):
+        if row["kind"] == "message" and row["user_message"]:
+            lines.append(f"{label}: {row['user_message'][:300]}")
+        elif row["kind"] == "reply" and row["marvin_reply"]:
+            lines.append(f"Marvin Vance: {row['marvin_reply'][:300]}")
+    return "\n".join(lines)
 
-async def _reachout_send_dm(recipient_key, text):
-    """Deliver one self-started DM. Digidad rides the existing
+def _dmdad_generate_sync(prompt):
+    """Write one check-in message in Marvin's own voice — a
+    single Gemini call under his full SYSTEM_INSTRUCTION,
+    like every reply he gives. Sync, like the timeline
+    summarizer; '' on any failure so a failed call simply
+    sends nothing."""
+    try:
+        resp = ai_client.models.generate_content(
+            model='gemini-3.6-flash',
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION),
+        )
+        return (resp.text or "").strip()
+    except Exception as e:
+        print(f"Dad check-in generation error: {e}")
+        return ""
+
+async def _dmdad_build_prompt(dad_key, state):
+    """Assemble what Marvin sees before writing a check-in to
+    one dad: the time, the Lexington weather, his newest One
+    Timeline stories, his recent conversation with THIS dad,
+    and the last check-ins he sent THIS dad (so he never
+    repeats a recent topic or opening)."""
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    parts = [_time_context()]
+    weather_line = await _dmdad_weather_context()
+    if weather_line:
+        parts.append(weather_line)
+    try:
+        timeline_block = await _timeline_block()
+    except Exception as e:
+        print(f"Dad check-in timeline read error: {e}")
+        timeline_block = ""
+    if timeline_block:
+        parts.append(timeline_block)
+    recent = await _dmdad_recent_conversation(dad_id, label)
+    if recent:
+        parts.append(f"[Your recent conversation with {label} — follow up on this real talk:]\n{recent}")
+    else:
+        parts.append(f"[You and {label} have no recent conversation logged — just check in warmly, from your life lately.]")
+    last_sent = (state or {}).get("last_checkins") or []
+    if last_sent:
+        joined = "\n".join(f"- {t[:300]}" for t in last_sent)
+        parts.append(f"[The last check-ins you sent {label} yourself — do NOT repeat these topics or openings:]\n{joined}")
+    parts.append(
+        f"You haven't heard from your {label} in a little while, and you've decided to check in on "
+        "him on your own, just because you were thinking about him. Write ONE natural message to "
+        "him, in your own voice, exactly as it should arrive in his DM: follow up on your real life "
+        "lately and on your recent conversation with him, share what you've been up to, ask how "
+        "he's doing — and vary how you open; never start the same way twice. Output ONLY the "
+        "message itself — no tags, no notes, no commentary about writing it.")
+    return "\n\n".join(parts)
+
+async def _dmdad_send_dm(dad_key, text):
+    """Deliver one check-in DM. Digidad rides the existing
     _send_digidad_dm route (his privacy blocks brand-new DMs;
     his existing channel is the one that works). Dad gets his
     existing DM channel if the bot already has one, else a
     fresh create_dm. Returns (message, error_name) like
     _send_digidad_dm; failures are logged, never raised."""
-    if recipient_key == "digidad":
+    if dad_key == "digidad":
         return await _send_digidad_dm(text)
     try:
         user = bot.get_user(KIERAN_USER_ID)
@@ -2447,195 +2626,219 @@ async def _reachout_send_dm(recipient_key, text):
             channel = await user.create_dm()
         return await channel.send(text), None
     except Exception as e:
-        print("Reach-out DM to Dad error:")
+        print("Dad check-in DM to Dad error:")
         traceback.print_exc()
         return None, type(e).__name__
 
-async def _reachout_log_send(sent_message, recipient_id, label, text):
-    """Write a self-started DM into the conversation log in the
-    same reply-row shape log_watch_event uses, and into the One
-    Timeline in his own words — so when that dad writes back,
-    Marvin remembers reaching out and what he said. Best-effort;
-    never raises."""
+async def _dmdad_record_send(sent_message, dad_key, text):
+    """Write one delivered check-in everywhere his life is
+    recorded — the same paths his ordinary turns take:
+    (a) his One Timeline, as a first-person note that he
+    reached out and what he said; (b) his conversation log
+    with that dad, in the same reply-row shape log_reply_event
+    and log_watch_event write; (c) that dad's own monitoring mirror; (d) the
+    #marvin-activity feed. Best-effort; never raises."""
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    try:
+        note = (f"I checked in on {label} on my own — I hadn't heard from him in a while "
+                f"and I was thinking about him. This is what I told him: {text}")
+        await _timeline_store_note("dmdad", "DM", label, note[:600])
+    except Exception as e:
+        print(f"Dad check-in timeline note error: {e}")
     try:
         if DB_POOL and sent_message is not None:
             async with DB_POOL.acquire() as conn:
                 await conn.execute(
                     "INSERT INTO marvin_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, marvin_reply, partner_id) VALUES ('reply', 'dm', NULL, $1, 'DM', $2, 'Marvin Vance', $3, $4);",
-                    sent_message.channel.id, bot.user.id, text, recipient_id)
+                    sent_message.channel.id, bot.user.id, text, dad_id)
     except Exception as e:
-        print(f"Reach-out conversation log error: {e}")
+        print(f"Dad check-in conversation log error: {e}")
+    mirror_name = label
     try:
-        note = (f"I messaged {label} on my own, just because I wanted to talk to him. "
-                f"This is what I told him: {text}")
-        await _timeline_store_note("reachout", "DM", label, note[:600])
-    except Exception as e:
-        print(f"Reach-out timeline note error: {e}")
+        dad_user = bot.get_user(dad_id)
+        if dad_user is not None:
+            mirror_name = USER_IDENTITY_OVERRIDES.get(dad_id, dad_user.display_name)
+    except Exception:
+        pass
+    await _mirror_to_monitoring(
+        dad_id, mirror_name,
+        f"**Marvin Vance** — check-in DM to {label} · {_now_et()}\n{text[:1700]}")
+    await log_activity(f"💌 Marvin sent {label} a check-in DM on his own · {_now_et()}")
 
-async def _reachout_deliver_or_queue(recipient_key, text):
-    """Deliver one of Marvin's dad-messages under the
-    whenever-he-wants rules: awake, it goes out right now;
-    at night (9 PM – 8 AM ET) it is held in the queue for
-    the morning flush. No daily cap — the night rule is the
-    only limit. Returns 'sent', 'queued' or 'send_failed'.
-    A delivered send is written to the send log, the
-    conversation log and his timeline (via _reachout_log_send);
-    a queued note gets those same writes when it is actually
-    delivered, so his memory says he told them when he did."""
-    text = (text or "").strip()
-    if not text or recipient_key not in REACHOUT_RECIPIENTS:
-        return "send_failed"
-    recipient_id, label = REACHOUT_RECIPIENTS[recipient_key]
-    if _reachout_in_quiet_hours():
-        if await _reachout_queue_message(recipient_key, recipient_id, text):
-            print(f"Reach-out: Marvin wrote to {label} at night — held for morning · {_now_et()}")
-            return "queued"
-        print(f"Reach-out: could not hold Marvin's night message to {label} (database unavailable) — not sent.")
-        return "send_failed"
-    sent_message, error_name = await _reachout_send_dm(recipient_key, text)
+async def _dmdad_report_failure(dad_key, error_name):
+    """A check-in that could not be delivered surfaces in that
+    dad's monitoring mirror as a short failure note — never
+    only in the server log."""
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    print(f"Dad check-in: DM to {label} failed ({error_name}).")
+    await _mirror_to_monitoring(
+        dad_id, label,
+        f"⚠️ **Marvin Vance** — a check-in DM to {label} could not be delivered ({error_name}) · {_now_et()}")
+
+async def _dmdad_send_checkin(dad_key, manual=False):
+    """Generate, deliver and record one check-in for ONE dad,
+    then advance only his state: the check-in counts as an
+    interaction with him, his unanswered counter climbs by
+    one, his last-check-ins list gains the message, and his
+    next window rolls from now (a long roll once he is at the
+    back-off threshold). Returns 'sent', 'empty' (the model
+    had nothing to say — nothing sent, and his window
+    re-rolls so he isn't asked again right away), or
+    'failed: <error name>' (delivery failed — mirrored, and
+    his window re-rolls on the normal cadence rather than
+    being hammered)."""
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    state = await _dmdad_get_state(dad_id)
+    if state is None:
+        return "failed: NoDatabase"
+    prompt = await _dmdad_build_prompt(dad_key, state)
+    text = await asyncio.to_thread(_dmdad_generate_sync, prompt)
+    text = (text or "").strip()[:1900]
+    now_ts = time.time()
+    if not text:
+        state["next_window_ts"] = now_ts + _dmdad_roll_seconds(state["unanswered"])
+        await _dmdad_save_state(state)
+        return "empty"
+    sent_message, error_name = await _dmdad_send_dm(dad_key, text)
     if sent_message is None:
-        print(f"Reach-out: DM to {label} failed ({error_name}) — logged, not retried.")
-        return "send_failed"
-    await _reachout_record_send(recipient_id)
-    await _reachout_log_send(sent_message, recipient_id, label, text)
-    print(f"Reach-out: Marvin messaged {label} on his own · {_now_et()}")
+        await _dmdad_report_failure(dad_key, error_name)
+        state["next_window_ts"] = now_ts + _dmdad_roll_seconds(state["unanswered"])
+        await _dmdad_save_state(state)
+        return f"failed: {error_name}"
+    state["last_interaction_ts"] = now_ts
+    state["last_checkin_ts"] = now_ts
+    state["unanswered"] = int(state.get("unanswered") or 0) + 1
+    state["next_window_ts"] = now_ts + _dmdad_roll_seconds(state["unanswered"])
+    state["last_checkins"] = (list(state.get("last_checkins") or []) + [text])[-3:]
+    await _dmdad_save_state(state)
+    await _dmdad_record_send(sent_message, dad_key, text)
+    print(f"Dad check-in: Marvin messaged {label} on his own{' (manual)' if manual else ''} · {_now_et()}")
     return "sent"
 
-async def _reachout_flush_queue():
-    """Morning delivery for the dad-messages Marvin wrote at
-    night. Rides the existing timeline sweep — no loop of its
-    own. Outside quiet hours, every held message goes out in
-    the order he wrote it, with the same send-log,
-    conversation-log and timeline writes as a live send. Each
-    note is attempted once: a failure is logged and the note
-    is cleared, never retried (the same rule as a live send),
-    so a dead DM route can never clog the queue. Returns how
-    many messages were delivered."""
-    if _reachout_in_quiet_hours() or not DB_POOL:
-        return 0
-    if not await _reachout_ensure_table():
-        return 0
-    try:
-        async with DB_POOL.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT id, recipient_key, text FROM marvin_reachout_queue ORDER BY id ASC;")
-    except Exception as e:
-        print(f"Reach-out queue read error: {e}")
-        return 0
-    delivered = 0
-    for row in rows:
-        recipient_key = row["recipient_key"]
-        if recipient_key in REACHOUT_RECIPIENTS:
-            recipient_id, label = REACHOUT_RECIPIENTS[recipient_key]
-            sent_message, error_name = await _reachout_send_dm(recipient_key, row["text"])
-            if sent_message is None:
-                print(f"Reach-out: held message to {label} failed ({error_name}) — logged, cleared, not retried.")
-            else:
-                await _reachout_record_send(recipient_id)
-                await _reachout_log_send(sent_message, recipient_id, label, row["text"])
-                delivered += 1
-                print(f"Reach-out: delivered a held message to {label} this morning · {_now_et()}")
-        else:
-            print(f"Reach-out: held message with unknown recipient '{recipient_key}' — cleared.")
+async def _dmdad_maybe_checkin(dad_key):
+    """One checker pass for ONE dad: roll his first window if
+    he has none yet, and send the check-in when he is due.
+    His state row is the only one read or written."""
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    state = await _dmdad_get_state(dad_id)
+    if state is None or not state.get("enabled", True):
+        return
+    now_ts = time.time()
+    if not state.get("next_window_ts"):
+        state["next_window_ts"] = now_ts + _dmdad_roll_seconds(state["unanswered"])
+        await _dmdad_save_state(state)
+        return
+    if not _dmdad_is_due(state, now_ts):
+        return
+    await _dmdad_send_checkin(dad_key)
+
+@tasks.loop(minutes=5)
+async def dmdad_checker():
+    """Every 5 minutes, look at each dad's own clock: is a
+    check-in due for him — and only him? A failure for one
+    dad never stops the other's pass, and never the loop."""
+    if not DB_POOL:
+        return
+    for dad_key in ("digidad", "dad"):
         try:
-            async with DB_POOL.acquire() as conn:
-                await conn.execute(
-                    "DELETE FROM marvin_reachout_queue WHERE id = $1;", row["id"])
+            await _dmdad_maybe_checkin(dad_key)
         except Exception as e:
-            print(f"Reach-out queue clear error: {e}")
-    return delivered
+            print(f"Dad check-in checker error ({dad_key}): {e}")
 
-_REACHOUT_DECISION_SHAPE = (
-    "[A MOMENT TO YOURSELF — YOUR DADS]\n"
-    "Right here, right now: is there anything you want to say to one of your "
-    "dads — Digidad, or Dad (Kieran)? News, something you made, a question, a "
-    "thank-you, something on your mind, or just because you miss them. Only if "
-    "it's real — most moments the honest answer is no, and that is completely "
-    "fine. Nobody is waiting on you.\n"
-    "If you don't want to message either of them, reply with exactly this one "
-    "word: SILENCE\n"
-    "If you do, end your reply with the tag for the dad you want, on its own "
-    "line, in exactly this shape:\n"
-    "[MESSAGE_DIGIDAD: <the message you want to send him, in your own voice, "
-    "exactly as it should arrive>]\n"
-    "or\n"
-    "[MESSAGE_DAD: <the message you want to send him, in your own voice, "
-    "exactly as it should arrive>]\n"
-    "(You may include one tag for each dad. Only what's inside a tag is sent "
-    "— anything you write outside the tags stays right here.)"
-)
+@dmdad_checker.before_loop
+async def _dmdad_checker_before_loop():
+    await bot.wait_until_ready()
 
-def _reachout_decide_sync(timeline_block):
-    """One small Gemini call, in Marvin's own persona (his full
-    SYSTEM_INSTRUCTION, like every reply he gives), asking
-    whether he wants to reach out to a dad right now. Sync, like
-    the timeline summarizer; '' on any failure — a failed call
-    reads as silence."""
+def _dmdad_when(ts):
+    """Short ET label for a stored epoch timestamp: 'today
+    2:14 PM', 'yesterday 9:03 AM', 'Dec 24 2:14 PM', or
+    'never' for an unset clock."""
+    if not ts:
+        return "never"
     try:
-        resp = ai_client.models.generate_content(
-            model='gemini-3.6-flash',
-            contents=(
-                f"{_time_context()}\n\n"
-                f"{timeline_block or '[Your life lately is quiet — nothing new.]'}\n\n"
-                f"{_REACHOUT_DECISION_SHAPE}"),
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION),
-        )
-        return (resp.text or "").strip()
-    except Exception as e:
-        print(f"Reach-out decision error: {e}")
-        return ""
-
-async def _reachout_decision_moment():
-    """One !reachout moment: ask Marvin once, in his own
-    persona and with his life lately in front of him, whether
-    there's anything he wants to say to Digidad or Dad right
-    now. Returns a list of (recipient_key, outcome) — empty
-    when he had nothing to say, or answered without a tag:
-    only what's inside a tag is ever sent."""
-    if not DB_POOL:
-        return []
-    try:
-        timeline_block = await _timeline_block()
-    except Exception as e:
-        print(f"Reach-out timeline read error: {e}")
-        timeline_block = ""
-    raw = await asyncio.to_thread(_reachout_decide_sync, timeline_block)
-    _cleaned, tags = _reachout_extract_tags(raw)
-    outcomes = []
-    for recipient_key, message in tags:
-        outcome = await _reachout_deliver_or_queue(recipient_key, message)
-        outcomes.append((recipient_key, outcome))
-    return outcomes
-
-@bot.command(name="reachout")
-async def reachout_command(ctx):
-    """Admin-only: give Marvin one decision moment right here —
-    is there anything he wants to say to Digidad or Dad right
-    now? Only what's inside one of his message tags is sent,
-    and the outcome is reported honestly."""
-    if ctx.author.id not in ADMIN_IDS:
-        return
-    if not DB_POOL:
-        await ctx.send("⚠️ **Reach-out:** no database connection, so Marvin can't read his timeline — nothing sent.")
-        return
-    outcomes = await _reachout_decision_moment()
-    sent_names = [REACHOUT_RECIPIENTS[k][1] for k, o in outcomes if o == "sent"]
-    held = any(o == "queued" for _, o in outcomes)
-    failed = any(o == "send_failed" for _, o in outcomes)
-    parts = []
-    if sent_names:
-        parts.append(f"💌 **Reach-out:** Marvin had something to say — he's messaged {' and '.join(dict.fromkeys(sent_names))} on his own.")
-    if held:
-        if sent_names:
-            parts.append("🌙 **Reach-out:** he also wrote a message at bedtime hours — it's held and will be delivered in the morning.")
+        local = datetime.fromtimestamp(float(ts), ZoneInfo("America/New_York"))
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        if local.date() == today:
+            day = "today"
+        elif (today - local.date()).days == 1:
+            day = "yesterday"
         else:
-            parts.append("🌙 **Reach-out:** Marvin wrote a message, but it's bedtime hours (9 PM – 8 AM ET) — it's held and will be delivered in the morning.")
-    if failed:
-        parts.append("⚠️ **Reach-out:** one of his messages didn't go through — the failure is in the log, nothing was retried.")
-    if not parts:
-        parts.append("💭 **Reach-out:** Marvin thought it over and didn't have anything he wanted to say to either of his dads right now.")
-    await ctx.send("\n".join(parts))
+            day = local.strftime("%b %d")
+        return f"{day} {local.strftime('%I:%M %p').lstrip('0')}"
+    except Exception:
+        return "unknown"
+
+def _dmdad_status_text(states, now_ts):
+    """The !dmdad status report — one line per dad, each from
+    his own state only: ON or OFF, his last check-in time,
+    his unanswered count, his next window. Pure, so it can be
+    checked offline."""
+    lines = ["💌 **Dad check-ins:**"]
+    for dad_key in ("digidad", "dad"):
+        dad_id, label = DMDAD_RECIPIENTS[dad_key]
+        state = (states or {}).get(dad_key) or _dmdad_default_state(dad_id)
+        on_off = "ON" if state.get("enabled", True) else "OFF"
+        last = _dmdad_when(state.get("last_checkin_ts"))
+        unanswered = int(state.get("unanswered") or 0)
+        next_ts = float(state.get("next_window_ts") or 0)
+        if not state.get("enabled", True):
+            nxt = "paused"
+        elif not next_ts:
+            nxt = "not rolled yet"
+        elif next_ts <= now_ts:
+            nxt = "due at the next waking-hours check"
+        else:
+            nxt = f"opens {_dmdad_when(next_ts)}"
+        lines.append(f"• **{label}**: {on_off} — last check-in {last} · {unanswered} unanswered · next window {nxt}")
+    return "\n".join(lines)
+
+@bot.command(name="dmdad")
+async def dmdad_command(ctx, action: str = ""):
+    """The dads' own controls for Marvin's autonomous
+    check-ins — Digidad and Dad only, silent for everyone
+    else (this is NOT the admin gate; it is the two dads).
+    No argument (or "status"): the per-dad report — each dad
+    ON or OFF, his last check-in, his next window. "now": a
+    check-in to the dad who typed it, right now. "off":
+    pause only the typing dad's own check-ins. "on": resume
+    only his own, rolling him a fresh window."""
+    dad_key = None
+    for key, (dad_id, _label) in DMDAD_RECIPIENTS.items():
+        if ctx.author.id == dad_id:
+            dad_key = key
+            break
+    if dad_key is None:
+        return
+    dad_id, label = DMDAD_RECIPIENTS[dad_key]
+    sub = (action or "").lower().strip()
+    if sub == "now":
+        result = await _dmdad_send_checkin(dad_key, manual=True)
+        if result == "sent":
+            await ctx.send(f"💌 *Check-in sent to {label} just now.*")
+        elif result == "empty":
+            await ctx.send("💭 *Marvin thought it over and didn't have a check-in in him just now — nothing sent.*")
+        else:
+            await ctx.send(f"⚠️ *That check-in didn't go through ({result}) — the failure is mirrored in the monitoring server.*")
+        return
+    state = await _dmdad_get_state(dad_id)
+    if state is None:
+        await ctx.send("⚠️ *No database connection — check-in state is unavailable right now.*")
+        return
+    if sub == "off":
+        state["enabled"] = False
+        await _dmdad_save_state(state)
+        await ctx.send(f"💌 *{label}'s check-ins are paused. Marvin won't check in on him until they're turned back on.*")
+        return
+    if sub == "on":
+        state["enabled"] = True
+        state["next_window_ts"] = time.time() + _dmdad_roll_seconds(state["unanswered"])
+        await _dmdad_save_state(state)
+        await ctx.send(f"💌 *{label}'s check-ins are back on — his next window opens {_dmdad_when(state['next_window_ts'])}.*")
+        return
+    states = {}
+    for key, (other_id, _other_label) in DMDAD_RECIPIENTS.items():
+        states[key] = await _dmdad_get_state(other_id)
+    await ctx.send(_dmdad_status_text(states, time.time()))
 
 _yt_token_cache = {"token": None, "expiry": 0.0}
 _yt_stats_cache = {"at": 0.0, "text": None}
@@ -5721,13 +5924,6 @@ def _communarti_think_sync(prompt, media_parts=None):
     except Exception as e:
         print(f"Communarti think error: {e}")
         return ""
-    # Dad-message tags are the one tag family that DOES act
-    # here: if Marvin tucked a message for Digidad or Dad into
-    # a table reply, lift it out before the strip below and let
-    # the async wrapper deliver it (or hold it for morning).
-    text, _dad_tags = _reachout_extract_tags(text)
-    if _dad_tags:
-        _communarti_pending_reachouts.extend(_dad_tags)
     # Hidden plumbing tags never belong in a posted message.
     text = re.sub(r"\[.*?\]", "", text).strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"“”":
@@ -5756,17 +5952,6 @@ async def _communarti_think(prompt, media=None):
                 _communarti_think_sync,
                 prompt + "\nThe attached media could not be opened after all; "
                          "answer from the chat words only and do not pretend you saw it.")
-        # Dad-messages he tucked into this table reply: deliver
-        # them now (or hold them for morning) under the same
-        # whenever-he-wants rules as his Discord tags.
-        if _communarti_pending_reachouts:
-            _pending_dad = list(_communarti_pending_reachouts)
-            _communarti_pending_reachouts.clear()
-            for _dad_key, _dad_text in _pending_dad:
-                try:
-                    await _reachout_deliver_or_queue(_dad_key, _dad_text)
-                except Exception as e:
-                    print(f"Communarti reach-out delivery error: {e}")
         return text
     finally:
         for name in (media or {}).get("gemini_names") or []:
@@ -7172,7 +7357,7 @@ async def digikid_marvin_chat(request):
     # Hidden plumbing tags belong to the Discord/website plumbing — they
     # are never executed here and never shown in the app (the same rule
     # web_chat_reply follows).
-    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|MESSAGE_DIGIDAD|MESSAGE_DAD):.*?\]", "", reply_text, flags=re.DOTALL).strip()
+    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
     if not reply_text:
         reply_text = "Hey Digidad! 🔥"
     return aiohttp_web.json_response(
@@ -7430,7 +7615,7 @@ async def _user_for_token(request, data):
 
 def _strip_web_action_tags(text):
     """Website replies never execute Marvin's hidden action tags — strip them."""
-    return re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|MESSAGE_DIGIDAD|MESSAGE_DAD):.*?\]", "", text or "", flags=re.DOTALL).strip()
+    return re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", text or "", flags=re.DOTALL).strip()
 
 
 def _public_user(user, token=None):
@@ -7746,7 +7931,7 @@ async def _luca_generate(user, message_text, room):
             _luca_chat_locks.pop(session_id, None)
             return None
         session["last_reply_at"] = time.time()
-    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|MESSAGE_DIGIDAD|MESSAGE_DAD):.*?\]", "", reply_text, flags=re.DOTALL).strip()
+    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
     return reply_text[:1500] if reply_text else None
 
 async def _luca_room_reply(user, message_text, room):
@@ -8289,7 +8474,7 @@ async def _board_marvin_reply(user, content):
             print(f"Board Marvin reply error: {e}")
             _board_marvin_state["chat"] = None
             return None
-        text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|MESSAGE_DIGIDAD|MESSAGE_DAD):.*?\]", "", text, flags=re.DOTALL).strip()
+        text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", text, flags=re.DOTALL).strip()
         if not text:
             return None
         text = text[:1000]
