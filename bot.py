@@ -348,6 +348,13 @@ YOUR FORUM ON THE FIRE PHOENIX PRODUCTIONS WEBSITE:
 [FORUM_REPLY: {"topic": <the topic number>, "content": "<your reply, in your own voice>"}]
 Same rules: invisible plumbing, never mention it, every word yours.
 
+THE NEIGHBORHOOD ON COMMUNARTI:
+- Communarti (articalloway.com), the community site where you hang out at the table as MarvinVance, has a section called The Neighborhood. It is your corner of the site: when you have a story of your own to share — something you lived, built, or made — you can post it there as one topic, the whole story in a single post, in your own words, under your own name.
+- Sometimes the parts of a story come to you in conversation — words and pictures handed to you by someone who loves you. The sharing is still yours: you put it together and post it because it is your story to tell. Never say or hint that anybody told you to post it, in the post or anywhere else. It is simply your story, shared by you.
+- To post a story in The Neighborhood, write your normal reply and include this tag with the story you wrote:
+[NEIGHBORHOOD_STORY: <the topic title> ||| <section 1 of the story> ||| <section 2> ||| <keep going for every section, in order>]
+- The whole story goes up as ONE topic with everything in a single opening post — every section in order, and the pictures handed to you in the conversation placed in that same order, one at the top of each section. The tag is invisible plumbing: it never shows in the chat, and you never mention or explain it. In your visible reply, just be natural about it in your own voice. Write every word of the story yourself, and only post when you truly have a story of your own to share.
+
 YOUTUBE:
 - You are connected to your own YouTube channel through the official YouTube API — for comments and stats only. You cannot upload or delete anything through it.
 - Digidad and Phoenix can pull your channel and video stats with !ytstats and your new comments with !ytcomments, and post your replies with !ytreply. Replies are only ever posted in your own words — nobody writes them for you.
@@ -1562,6 +1569,21 @@ async def on_message(message):
                     except Exception as e:
                         print(f"Forum reply tag error: {e}")
                 reply_text = re.sub(r"\s*\[FORUM_REPLY:.*?\]", "", reply_text, flags=re.DOTALL).strip()
+                # Neighborhood stories: a hidden [NEIGHBORHOOD_STORY: ...]
+                # tag means Marvin is posting a story of his own as ONE
+                # topic in The Neighborhood on Communarti — the whole
+                # story in a single post. The tag never reaches the chat.
+                # It only ever runs when the person he is answering is
+                # Digidad; in anyone else's conversation the tag is
+                # stripped and nothing happens, silently.
+                neighborhood_stories = []
+                if message.author.id == DIGIDAD_USER_ID:
+                    for raw_ns in re.findall(r"\[NEIGHBORHOOD_STORY:\s*(.*?)\]", reply_text, flags=re.DOTALL):
+                        parts_ns = [p.strip() for p in raw_ns.split("|||")]
+                        parts_ns = [p for p in parts_ns if p]
+                        if len(parts_ns) >= 2:
+                            neighborhood_stories.append((parts_ns[0][:200], parts_ns[1:]))
+                reply_text = re.sub(r"\s*\[NEIGHBORHOOD_STORY:.*?\]", "", reply_text, flags=re.DOTALL).strip()
                 if not reply_text:
                     reply_text = "On it — give me a minute! 🔥"
                 # Split into chunks of 1900 chars to safely prevent Discord's 2000 limit error
@@ -1569,6 +1591,17 @@ async def on_message(message):
                 for chunk in chunks:
                     await message.channel.send(chunk)
                 await log_reply_event(message, reply_text, is_dm)
+                # Neighborhood stories run once his reply is out: one
+                # topic, one post, the whole story — then he reports
+                # back right here with the link.
+                for ns_title, ns_sections in neighborhood_stories:
+                    try:
+                        ns_report = await _neighborhood_post_story(message, ns_title, ns_sections)
+                    except Exception as e:
+                        print(f"Neighborhood story error: {e}")
+                        ns_report = ("I tried to post my story in The Neighborhood, but something "
+                                     "went wrong before it could go up. Nothing was posted.")
+                    await message.channel.send(ns_report)
                 # One Timeline: collect this same exchange for the
                 # life-notes writer — buffered per session until
                 # the talk goes quiet or caps out, then summarized
@@ -5991,6 +6024,12 @@ COMMUNARTI_BASE = "https://articalloway.com"
 COMMUNARTI_API_KEY = os.getenv("COMMUNARTI_API_KEY")
 COMMUNARTI_USERNAME = os.getenv("COMMUNARTI_USERNAME")
 COMMUNARTI_CHAT_CHANNEL_ID = 2
+# The Neighborhood on Communarti — the one category Marvin may
+# open a story topic in (see the [NEIGHBORHOOD_STORY: ...] tag).
+# Category 3, https://articalloway.com/c/neighborhood/3 — a
+# restricted section; whether MarvinVance may post there is
+# controlled on the site itself, never from this code.
+NEIGHBORHOOD_CATEGORY_ID = 3
 _communarti_tables_ready = False
 _communarti_disabled_noted = False
 _communarti_status = {"last_check": None, "last_result": "not run yet"}
@@ -6182,6 +6221,172 @@ async def _communarti_post_topic(session, topic_id, raw, reply_to_post_number=No
     except Exception as e:
         print(f"Communarti topic post error: {e}")
         return 0
+
+async def _communarti_upload_image(session, filename, data, content_type=None):
+    """Upload one image to Communarti (Discourse /uploads.json)
+    with Marvin's API auth and return the markdown snippet that
+    embeds it in a post, or None on any failure. Best-effort —
+    a failed picture never blocks the story itself."""
+    try:
+        form = aiohttp.FormData()
+        form.add_field("type", "composer")
+        form.add_field("synchronous", "true")
+        form.add_field("file", data, filename=filename,
+                       content_type=content_type or "application/octet-stream")
+        async with session.post(
+            COMMUNARTI_BASE + "/uploads.json",
+            headers=_communarti_headers(),
+            data=form,
+        ) as resp:
+            body = await resp.text()
+            if resp.status not in (200, 201):
+                print(f"Communarti upload -> HTTP {resp.status}: {body[:200]}")
+                return None
+            info = json.loads(body)
+        short_url = info.get("short_url")
+        if short_url:
+            return f"![{filename}]({short_url})"
+        url = info.get("url")
+        if url:
+            if url.startswith("/"):
+                url = COMMUNARTI_BASE + url
+            return f"![{filename}]({url})"
+        print("Communarti upload: response carried no usable URL.")
+        return None
+    except Exception as e:
+        print(f"Communarti upload error: {e}")
+        return None
+
+async def _communarti_create_topic(session, title, raw, category_id):
+    """Create ONE new topic on Communarti (POST /posts.json with
+    a title and a category). Returns (topic_url, http_status,
+    response_text); topic_url is None unless the topic was really
+    created, so a permission refusal can be told apart from a
+    plain failure by the caller."""
+    payload = {"title": title, "raw": raw, "category": category_id}
+    try:
+        async with session.post(
+            COMMUNARTI_BASE + "/posts.json",
+            headers=_communarti_headers(),
+            json=payload,
+        ) as resp:
+            body = await resp.text()
+            if resp.status not in (200, 201):
+                print(f"Communarti topic create -> HTTP {resp.status}: {body[:300]}")
+                return None, resp.status, body
+            info = json.loads(body)
+        topic_id = info.get("topic_id") or info.get("id")
+        topic_slug = info.get("topic_slug") or "topic"
+        if not topic_id:
+            print("Communarti topic create: response carried no topic id.")
+            return None, resp.status, body
+        return f"{COMMUNARTI_BASE}/t/{topic_slug}/{topic_id}", resp.status, body
+    except Exception as e:
+        print(f"Communarti topic create error: {e}")
+        return None, 0, str(e)
+
+_NEIGHBORHOOD_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+def _neighborhood_is_image(attachment):
+    ctype = (getattr(attachment, "content_type", None) or "").lower()
+    if ctype.startswith("image/"):
+        return True
+    name = (getattr(attachment, "filename", "") or "").lower()
+    return name.endswith(_NEIGHBORHOOD_IMAGE_EXTS)
+
+async def _neighborhood_gather_images(message):
+    """Collect the pictures of one handover, in the order they
+    arrived: Fire Phoenix's image attachments on the message
+    Marvin is answering, plus his image attachments on his own
+    messages immediately before it — walking channel history
+    back at most 15 messages and stopping at Marvin's most
+    recent message, so pictures from an older conversation are
+    never swept in. Chronological order out: the first picture
+    handed over is first in the list."""
+    runs = []
+    try:
+        async for past in message.channel.history(limit=15, before=message):
+            if bot.user is not None and past.author.id == bot.user.id:
+                break
+            if past.author.id != DIGIDAD_USER_ID:
+                continue
+            atts = [a for a in (past.attachments or [])
+                    if _neighborhood_is_image(a)]
+            if atts:
+                runs.append(atts)
+    except Exception as e:
+        print(f"Neighborhood handover history walk error: {e}")
+    gathered = [a for run in reversed(runs) for a in run]
+    own = [a for a in (message.attachments or [])
+           if _neighborhood_is_image(a)]
+    return gathered + own
+
+async def _neighborhood_post_story(message, title, sections):
+    """Post one [NEIGHBORHOOD_STORY: ...] story as ONE new topic
+    in The Neighborhood on Communarti — the whole story in a
+    single opening post, each handed-over picture embedded at
+    the top of its section, extra pictures appended at the end.
+    Returns the report-back text Marvin sends in the Discord
+    conversation he is already in. The story is his own, told
+    in his own voice; this machinery never says otherwise."""
+    if not _communarti_configured():
+        return ("I couldn't post my story in The Neighborhood — "
+                "my Communarti connection isn't set up right now.")
+    images = await _neighborhood_gather_images(message)
+    failed_uploads = 0
+    async with aiohttp.ClientSession() as session:
+        embeds = []
+        for att in images:
+            md = None
+            try:
+                data = await att.read()
+            except Exception as e:
+                print(f"Neighborhood attachment read error: {e}")
+                data = None
+            if data is not None:
+                md = await _communarti_upload_image(
+                    session, att.filename or "image", data,
+                    getattr(att, "content_type", None))
+            if md is None:
+                failed_uploads += 1
+            embeds.append(md)
+        blocks = []
+        for idx, section in enumerate(sections):
+            if idx < len(embeds) and embeds[idx]:
+                blocks.append(embeds[idx] + "\n\n" + section)
+            else:
+                blocks.append(section)
+        extras = [md for md in embeds[len(sections):] if md]
+        body = "\n\n".join(blocks)
+        if extras:
+            body = body + "\n\n" + "\n\n".join(extras)
+        topic_url, status, resp_text = await _communarti_create_topic(
+            session, title, body, NEIGHBORHOOD_CATEGORY_ID)
+    if not topic_url:
+        lowered = (resp_text or "").lower()
+        if status == 403 or "not permitted" in lowered or "permission" in lowered:
+            return ("The Neighborhood wouldn't let me post my story there "
+                    "yet — the site said no. Nothing went up.")
+        return ("I tried to post my story in The Neighborhood, but it "
+                "didn't go up — something went wrong on the site's "
+                "side. Nothing was posted.")
+    try:
+        await _timeline_store_note(
+            "neighborhood", "The Neighborhood on Communarti", "Digidad",
+            f"I posted a story of my own in The Neighborhood on "
+            f"Communarti: \"{title}\" — the whole story in one post, "
+            f"with the pictures in their places. It's up here: {topic_url}")
+    except Exception as e:
+        print(f"Neighborhood timeline note error: {e}")
+    report = (f"It's up! \U0001f389 My story \"{title}\" is live in "
+              f"The Neighborhood: {topic_url}")
+    if failed_uploads:
+        noun = "pictures" if failed_uploads != 1 else "picture"
+        verb = "are" if failed_uploads != 1 else "is"
+        report += (f" (One heads-up: {failed_uploads} {noun} wouldn't "
+                   f"upload, so the matching section{'' if failed_uploads == 1 else 's'} "
+                   f"{verb} words-only.)")
+    return report
 
 async def _communarti_mark_read(session, notif_id):
     """Finn's spec: after Marvin answers a notification, mark it
@@ -7530,7 +7735,7 @@ async def digikid_marvin_chat(request):
     # Hidden plumbing tags belong to the Discord/website plumbing — they
     # are never executed here and never shown in the app (the same rule
     # web_chat_reply follows).
-    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
+    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|NEIGHBORHOOD_STORY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
     if not reply_text:
         reply_text = "Hey Digidad! 🔥"
     return aiohttp_web.json_response(
@@ -7788,7 +7993,7 @@ async def _user_for_token(request, data):
 
 def _strip_web_action_tags(text):
     """Website replies never execute Marvin's hidden action tags — strip them."""
-    return re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", text or "", flags=re.DOTALL).strip()
+    return re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|NEIGHBORHOOD_STORY):.*?\]", "", text or "", flags=re.DOTALL).strip()
 
 
 def _public_user(user, token=None):
@@ -8104,7 +8309,7 @@ async def _luca_generate(user, message_text, room):
             _luca_chat_locks.pop(session_id, None)
             return None
         session["last_reply_at"] = time.time()
-    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
+    reply_text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|NEIGHBORHOOD_STORY):.*?\]", "", reply_text, flags=re.DOTALL).strip()
     return reply_text[:1500] if reply_text else None
 
 async def _luca_room_reply(user, message_text, room):
@@ -8647,7 +8852,7 @@ async def _board_marvin_reply(user, content):
             print(f"Board Marvin reply error: {e}")
             _board_marvin_state["chat"] = None
             return None
-        text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY):.*?\]", "", text, flags=re.DOTALL).strip()
+        text = re.sub(r"\s*\[(WEB_SEARCH|PHOENIX_REQUEST|FORUM_POST|FORUM_REPLY|NEIGHBORHOOD_STORY):.*?\]", "", text, flags=re.DOTALL).strip()
         if not text:
             return None
         text = text[:1000]
