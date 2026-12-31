@@ -2841,6 +2841,178 @@ async def dmdad_command(ctx, action: str = ""):
         states[key] = await _dmdad_get_state(other_id)
     await ctx.send(_dmdad_status_text(states, time.time()))
 
+# ---------------------------------------------------------
+# DAD-TO-DAD RELAYS — !telldad / !telldigidad (Fire Phoenix,
+# 2026-12-30). Either dad can hand Marvin a message for the
+# other: !telldad is Digidad's alone and carries his words to
+# Dad; !telldigidad is Dad's alone and carries his words to
+# Digidad. The body is carried VERBATIM — no generation, no
+# rewording, nothing added inside it — under one fixed
+# framing line ("Digidad asked me to tell you:" / "Dad asked
+# me to tell you:"). Each command answers ONLY to its own
+# dad: anyone else — the other dad on the wrong command, an
+# admin who is neither dad, anyone at all — gets silence: no
+# reply, no delivery, no state change. Relays go out
+# immediately, at any hour: the !dmdad waking-hours and
+# quiet rules do NOT apply, because this is a dad speaking,
+# not a check-in, and no check-in clock or counter is ever
+# touched. Delivery rides the proven !dmdad routes (Digidad
+# via _send_digidad_dm; Dad via his existing DM channel,
+# else create_dm). A delivered relay is recorded on the same
+# paths as a sent check-in: his conversation log with the
+# dad who RECEIVED it (partner_id = that dad, the full
+# carried text as his reply), a first-person One Timeline
+# note that he carried a message between his dads with the
+# message included, that dad's monitoring mirror, and the
+# activity feed. A relay that cannot be delivered tells the
+# sender honestly in place and mirrors a failure note into
+# the receiving dad's monitoring channel — and writes no
+# Timeline note: it didn't happen.
+# ---------------------------------------------------------
+TELLDAD_FRAMING = {
+    "digidad": "Digidad asked me to tell you:",
+    "dad": "Dad asked me to tell you:",
+}
+TELLDAD_RECIPIENT = {"digidad": "dad", "dad": "digidad"}
+
+def _telldad_delivered_text(from_key, body):
+    """The exact DM text for one relay: the sending dad's
+    fixed framing line, then his message byte-for-byte as he
+    typed it after the command — nothing generated, nothing
+    reworded, nothing added inside the body. Pure, so it can
+    be checked offline."""
+    return f"{TELLDAD_FRAMING[from_key]}\n{body}"
+
+def _telldad_chunks(text):
+    """Split one delivered relay text into Discord-sized
+    pieces (2000 characters at most) without dropping or
+    changing a single character — joined back together, the
+    pieces are the text exactly. Almost every relay is one
+    piece; this only matters for a very long message. Pure."""
+    if len(text) <= 2000:
+        return [text]
+    return [text[i:i + 2000] for i in range(0, len(text), 2000)]
+
+async def _telldad_deliver(from_key, body):
+    """Carry one dad's words to the other dad, right now, via
+    the proven !dmdad send route for the receiving dad.
+    Returns (first_sent_message, delivered_text, error_name):
+    on success the first delivered message, the full text
+    that was carried, and None; on failure None, the text
+    that was attempted, and the failing exception's class
+    name. Failures are logged by the send route, never
+    raised."""
+    to_key = TELLDAD_RECIPIENT[from_key]
+    delivered = _telldad_delivered_text(from_key, body)
+    first_sent = None
+    for piece in _telldad_chunks(delivered):
+        sent_message, error_name = await _dmdad_send_dm(to_key, piece)
+        if sent_message is None:
+            return None, delivered, error_name
+        if first_sent is None:
+            first_sent = sent_message
+    return first_sent, delivered, None
+
+async def _telldad_record_send(sent_message, from_key, body, delivered):
+    """Write one delivered relay into Marvin's life records —
+    the same paths a sent check-in takes (_dmdad_record_send):
+    (a) his One Timeline, as a first-person note that he
+    carried a message from one dad to the other, with the
+    message itself included; (b) his conversation log with
+    the dad who RECEIVED it, in the same reply-row shape,
+    partner_id = that dad and the full carried text as his
+    reply; (c) that dad's own monitoring mirror; (d) the
+    #marvin-activity feed. Best-effort; never raises."""
+    _from_id, from_label = DMDAD_RECIPIENTS[from_key]
+    to_key = TELLDAD_RECIPIENT[from_key]
+    to_id, to_label = DMDAD_RECIPIENTS[to_key]
+    try:
+        note = (f"I carried a message from {from_label} to {to_label} for him — "
+                f"he asked me to pass it on, so I did, in his own words. "
+                f"This is the message I carried: {body}")
+        await _timeline_store_note("telldad", "DM", to_label, note[:600])
+    except Exception as e:
+        print(f"Dad relay timeline note error: {e}")
+    try:
+        if DB_POOL and sent_message is not None:
+            async with DB_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO marvin_conversation_log (kind, scope, guild_id, channel_id, channel_name, user_id, user_name, marvin_reply, partner_id) VALUES ('reply', 'dm', NULL, $1, 'DM', $2, 'Marvin Vance', $3, $4);",
+                    sent_message.channel.id, bot.user.id, delivered, to_id)
+    except Exception as e:
+        print(f"Dad relay conversation log error: {e}")
+    mirror_name = to_label
+    try:
+        dad_user = bot.get_user(to_id)
+        if dad_user is not None:
+            mirror_name = USER_IDENTITY_OVERRIDES.get(to_id, dad_user.display_name)
+    except Exception:
+        pass
+    await _mirror_to_monitoring(
+        to_id, mirror_name,
+        f"**Marvin Vance** — relay DM to {to_label} from {from_label} · {_now_et()}\n{delivered[:1700]}")
+    await log_activity(f"💌 Marvin carried a message from {from_label} to {to_label} · {_now_et()}")
+
+async def _telldad_report_failure(from_key, error_name):
+    """A relay that could not be delivered surfaces in the
+    RECEIVING dad's monitoring mirror as a short failure note
+    — the same mirror path a failed check-in uses — never
+    only in the server log. No Timeline note is written for a
+    failed relay: it didn't happen."""
+    _from_id, from_label = DMDAD_RECIPIENTS[from_key]
+    to_key = TELLDAD_RECIPIENT[from_key]
+    to_id, to_label = DMDAD_RECIPIENTS[to_key]
+    print(f"Dad relay: message from {from_label} to {to_label} failed ({error_name}).")
+    await _mirror_to_monitoring(
+        to_id, to_label,
+        f"⚠️ **Marvin Vance** — a relay message from {from_label} to {to_label} could not be delivered ({error_name}) · {_now_et()}")
+
+async def _telldad_handle(ctx, from_key, body):
+    """The shared body of !telldad / !telldigidad, run only
+    once the caller is known to be the command's own dad. An
+    empty body gets a short honest reply in place and nothing
+    is sent; a delivered relay gets the brief confirmation; a
+    failed one gets an honest failure reply in place, after
+    the mirror note is filed. Returns 'sent', 'empty', or
+    'failed: <error name>'."""
+    _to_id, to_label = DMDAD_RECIPIENTS[TELLDAD_RECIPIENT[from_key]]
+    body = body or ""
+    if not body.strip():
+        await ctx.send("💭 *Nothing to carry — put the message after the command and I'll take it straight over.*")
+        return "empty"
+    sent_message, delivered, error_name = await _telldad_deliver(from_key, body)
+    if sent_message is None:
+        await _telldad_report_failure(from_key, error_name)
+        await ctx.send(f"⚠️ *I couldn't deliver that to {to_label} ({error_name}) — the failure is mirrored in the monitoring server.*")
+        return f"failed: {error_name}"
+    await _telldad_record_send(sent_message, from_key, body, delivered)
+    await ctx.send(f"💌 Told {to_label}.")
+    return "sent"
+
+@bot.command(name="telldad")
+async def telldad_command(ctx, *, body: str = ""):
+    """Digidad's relay to Dad — Digidad's command ALONE
+    (Fire Phoenix only; this is not the admin gate and not
+    the !dmdad gate). Marvin carries the words after the
+    command to Dad's DM immediately, verbatim, under the
+    framing "Digidad asked me to tell you:". Anyone else who
+    types it — Dad included — gets silence."""
+    if ctx.author.id != DIGIDAD_USER_ID:
+        return
+    await _telldad_handle(ctx, "digidad", body)
+
+@bot.command(name="telldigidad")
+async def telldigidad_command(ctx, *, body: str = ""):
+    """Dad's relay to Digidad — Dad's command ALONE (Kieran
+    only). Marvin carries the words after the command to
+    Digidad's DM immediately, verbatim, under the framing
+    "Dad asked me to tell you:", riding the _send_digidad_dm
+    route inside _dmdad_send_dm. Anyone else who types it —
+    Digidad included — gets silence."""
+    if ctx.author.id != KIERAN_USER_ID:
+        return
+    await _telldad_handle(ctx, "dad", body)
+
 _yt_token_cache = {"token": None, "expiry": 0.0}
 _yt_stats_cache = {"at": 0.0, "text": None}
 _yt_tables_ready = False
