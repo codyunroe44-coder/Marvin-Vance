@@ -1084,6 +1084,8 @@ async def log_watch_event(channel, requester_id, requester_name, request_text, r
 TIMELINE_BUFFER_CAP = 60        # turns kept per session buffer
 TIMELINE_IDLE_SECONDS = 600     # quiet time before a talk is summarized
 TIMELINE_BLOCK_NOTES = 12       # stories carried into each prompt
+TIMELINE_BLOCK_FULL = 6         # newest stories carried in full (lighter backpack, 2027-01-01)
+TIMELINE_DIGEST_CHARS = 160     # older carried stories ride as first-sentence digests
 
 _timeline_buffers = {}  # session_key -> {"turns": [(speaker, text, is_marvin)], "last_activity": float, "place_label": str, "partner_label": str}
 
@@ -1247,12 +1249,33 @@ def _timeline_when_label(dt):
     except Exception:
         return "Earlier"
 
+def _timeline_digest(note, limit=TIMELINE_DIGEST_CHARS):
+    """The digest form of one timeline story for the prompt
+    block: the story's first sentence, verbatim. If that
+    sentence runs past the digest limit, the story's opening
+    words cut at a word boundary with an ellipsis; a story
+    with no sentence boundary digests to its first ~limit
+    characters the same way. The stored story is never
+    touched — this only shapes what rides into a prompt."""
+    text = " ".join((note or "").split())
+    if len(text) <= limit:
+        return text
+    m = re.search(r"[.!?](?:\s|$)", text)
+    if m and m.start() + 1 <= limit:
+        return text[:m.start() + 1]
+    cut = text[:limit].rsplit(" ", 1)[0]
+    return (cut or text[:limit]) + "…"
+
 async def _timeline_block(limit=TIMELINE_BLOCK_NOTES):
     """The newest timeline notes across every surface, oldest
     first, as one clearly-labelled prompt block — the same block
     his Discord prompts and his Communarti think calls read.
     '' when the timeline is empty or unavailable, so an empty
-    timeline injects nothing."""
+    timeline injects nothing. Lighter backpack (Fire Phoenix,
+    2027-01-01): the newest TIMELINE_BLOCK_FULL stories ride in
+    full and the older carried ones ride as first-sentence
+    digests — the stories themselves stay stored in full; only
+    the per-prompt weight changes."""
     if not DB_POOL:
         return ""
     try:
@@ -1270,9 +1293,15 @@ async def _timeline_block(limit=TIMELINE_BLOCK_NOTES):
         "across all your rooms and the Communarti table. Weave them in naturally "
         "when they fit; do not recite the list.]"
     ]
-    for row in reversed(rows):
+    # Rows arrive newest first: full text for the newest few,
+    # digests for the rest, then flipped to oldest-first to read.
+    carried = []
+    for idx, row in enumerate(rows):
+        note = row["note"] if idx < TIMELINE_BLOCK_FULL else _timeline_digest(row["note"])
+        carried.append((row, note))
+    for row, note in reversed(carried):
         place = row["place_label"] or "Discord"
-        lines.append(f"- [{_timeline_when_label(row['created_at'])} · {place}] {row['note']}")
+        lines.append(f"- [{_timeline_when_label(row['created_at'])} · {place}] {note}")
     return "\n".join(lines)
 
 @bot.event
